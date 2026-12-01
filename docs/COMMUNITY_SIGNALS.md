@@ -63,7 +63,7 @@ CREATE INDEX reports_plugin ON working_reports(plugin_id, hidden);
 ## Endpoints
 | Route | Auth | Purpose |
 |---|---|---|
-| `GET /api/counts` | none, edge-cached | `{counts: {id: {working, likes, versions: {version: n}, recent?}}}` (`recent`: distinct people reporting working in the last 7 days, used by the Recommended trending boost; in the Worker code since 2026-12-01, not deployed yet); the page picks the newest version from its own catalog data |
+| `GET /api/counts` | none, edge-cached | `{counts: {id: {working, likes, versions: {version: n}, recent?}}}` (`recent`: distinct people reporting working in the last 7 days, used by the Recommended trending boost; sent by the deployed Worker since 2026-12-01; absent when 0); the page picks the newest version from its own catalog data |
 | `POST /api/working` | member | body `{plugin, version, device, os}`; insert or no-op on duplicate |
 | `DELETE /api/working` | member | withdraw own report |
 | `POST /api/like`, `DELETE /api/like` | member | like or unlike |
@@ -188,9 +188,10 @@ setting `hidden`; counts exclude hidden rows. State this in the announcement so 
     the maintainer's 2026-11-05 decision (see CATALOG_QUALITY.md); the Verified badge and tier themselves are unchanged.
     **Trending (2026-12-01, offline):** `counts[id].recent`, the distinct people who reported it working in the last 7 days, adds 1.5 each, at most 4
     people (6 points), so a plugin with a few fresh reports can pass a long-established one and the top of the list changes as reports arrive. A
-    service that sends no `recent` adds nothing (tested). **The Worker code sends it (open-mpc/open-mpc.github.io#1, merged
-    2026-12-01, 44 offline Worker tests pass), but it is not deployed as of that date:** until `wrangler deploy` is run from `worker/` on `main`, the
-    live `/api/counts` has no `recent` and Recommended is unchanged. Check `/api/counts` after deploying and update this line.
+    service that sends no `recent` adds nothing (tested). **The Worker sends it (open-mpc/open-mpc.github.io#1, merged
+    2026-12-01, 44 offline Worker tests pass; deployed 2026-12-01 per the maintainer, not checked from the agent session, whose network blocks the
+    Worker host).** `recent` is absent for a plugin with no reports in the last 7 days. The 1.5 weight and the cap of 4 are untuned: check the
+    real ordering once there are a few days of reports.
   - With the flag off nothing changes (verified). With the service down no strips, counts or extra sorts show and the page works.
   - Worker: `GET /api/plugin?id=` returns the breakdown and latest reports anonymously (no names, emails or ids), cached 5 minutes.
   - `tools/catalog_site/signals_browser_test.py` covers it against a mocked service and a mocked GitHub (all checks pass).
