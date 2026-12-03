@@ -3266,3 +3266,9 @@ boot, so `/etc` overlay drop-ins (addins, connman's restart policy) were not see
   defined(__linux__)`): an Apple-silicon macOS build of the wrapper (a host test or a desktop build on a Mac) is aarch64
   too and would otherwise have taken Gen2's debounce. Resolved by clang, preprocessed: 150 for aarch64 Linux, 0 for
   aarch64 macOS, armv7 Linux and x86.
+
+## 2026-12-03: installer app wrote every plugin file as 0644 on a `VST2 Plugins` stick (offline only)
+
+Found while reading Crate Digger issue #36 (`ENGINE NOT RUNNABLE`, MPC One Gen 1, MPC OS 3.10.1; the reporter's `bin/yt-dlp`, `ffmpeg` and `ffprobe` were `-rw-r--r--`).
+- **Bug (offline, Go test):** `extractFile` in `tools/desktop/vst2stick.go` created every file with mode 0644, so an engine's `yt-dlp`, `ffmpeg` and `python3` lost their exec bit on a stick. An exFAT or FAT stick shows every file as executable through its mount mask, so it went unnoticed; a stick formatted ext4 would have broken. Fixed: a zip entry with an exec bit is written 0755 and chmod'ed (umask). `TestVST2StickKeepsTheExecBit` fails without the fix.
+- **Not the cause of #36 (offline, read of source):** that reporter used the on-device Plugin Manager (`open-mpc/plugin-manager`). It unpacks the zip with `unzip`, then runs the package's `install.sh`, which restores exec bits from `MODES`; the v2.2.1 `-mpc-armv7.zip` carries `MODES` (67 executables) and both zips store 0755. How the reporter's files ended up 0644 is open. The plugin side now restores the bits itself (sd88me/mpc-vst-cratedigger `3c9aed1`, offline unit test only).

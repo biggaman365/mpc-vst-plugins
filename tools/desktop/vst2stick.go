@@ -251,7 +251,11 @@ func extractFile(f *zip.File, p string) error {
 		return err
 	}
 	defer rc.Close()
-	w, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	perm := os.FileMode(0o644)
+	if f.Mode()&0o111 != 0 { // the zip marks it executable (Crate Digger's yt-dlp, ffmpeg, python3): keep that, or it cannot run from an ext4 stick
+		perm = 0o755
+	}
+	w, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
 	if err != nil {
 		return err
 	}
@@ -259,7 +263,10 @@ func extractFile(f *zip.File, p string) error {
 		w.Close()
 		return err
 	}
-	return w.Close()
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(p, perm) // the umask may have taken bits off
 }
 
 // POST /api/vst2stick {out, arch, ids}: download the chosen catalog plugins for arch and write them to <out>/VST2 Plugins/ (a job).

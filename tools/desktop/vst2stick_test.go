@@ -209,3 +209,23 @@ func TestStickUserFilesSaveAs(t *testing.T) {
 		t.Fatal("the computer's file name must not be kept")
 	}
 }
+
+func TestVST2StickKeepsTheExecBit(t *testing.T) {
+	z := stickPkg(t, nil,
+		zent{"Acid-1.2.3/portable/me - VST - Acid/Content/engine/bin/yt-dlp", 0o755, "x"},
+		zent{"Acid-1.2.3/portable/me - VST - Acid/Content/readme.txt", 0o644, "x"})
+	out := t.TempDir()
+	if _, err := WriteVST2Folders(out, []string{z}, "armv7", quiet); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(out, "VST2 Plugins", "me - VST - Acid", "Content")
+	for name, want := range map[string]os.FileMode{"engine/bin/yt-dlp": 0o755, "readme.txt": 0o644} {
+		fi, err := os.Stat(filepath.Join(dir, filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != want {
+			t.Errorf("%s: mode %v, want %v", name, fi.Mode().Perm(), want)
+		}
+	}
+}
