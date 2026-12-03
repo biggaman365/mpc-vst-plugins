@@ -3,3 +3,4 @@
   "summary": "8 to 20 band vocoder with an internal string carrier, or play it from any track with Voxboy.",
   "screenshot": "https://raw.githubusercontent.com/stampman3000-jpg/voxman/v1.0.1/screenshots/voxman.png",
   "asset_pattern": "Voxman-[0-9]*-mpc-armv7.zip" }
+
