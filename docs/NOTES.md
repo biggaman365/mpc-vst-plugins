@@ -3299,5 +3299,8 @@ boot, so `/etc` overlay drop-ins (addins, connman's restart policy) were not see
   params (`"display": "int"`, `"nudge_pct": 3`) still skip numbers. **Known limitation of `nudge_pct` on a short range:** it moves
   one step per Q-Link event while MPC moves its own value 1/128 of the range (about 2 counts on 0-255), so during a continuous
   sweep MPC runs ahead and the scan's report corrects it only once the knob stops. `nudge_pct` is for long lists (a bank list
-  of up to 998 entries); on a short range, leave it out, and a Q-Link event moves about 2 counts in step with MPC.
-  Recommended to the author on #1287; `nudge_pct` itself is unchanged, because a larger step would make long lists skip entries again.
+  of up to 998 entries), and it is unchanged in this PR, because a larger step would make long lists skip entries again.
+  **Correction, 2026-12-03:** the first advice here, to leave `nudge_pct` out of a short range, was wrong for a port that needs
+  every value reachable with both the Q-Links and the wheel: a data wheel click is about 2.55 counts on 0-255, so without
+  `nudge_pct` six clicks settle on 3 each and `test_port.sh` fails (Griddler's own run, offline). So on a short range the drift
+  stays a known limitation of this PR; a fix is in progress on `claude/nudge-gesture` (offline only) and #1360.
