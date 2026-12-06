@@ -1,6 +1,6 @@
 {
   "id": "lpf-101",
-  "name": "LPF-101 Lowpass Filter",
+  "name": "Lowpass Filter LPF-101",
   "author": "sd88me",
   "repo": "sd88me/mpc-vst-pedalrack",
   "kind": "effect",
