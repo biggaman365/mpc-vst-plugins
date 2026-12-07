@@ -1,0 +1,18 @@
+{
+  "id": "sosa-a-type",
+  "name": "Sosa A-Type",
+  "author": "Sosa",
+  "repo": "open-mpc/mpc-vst-plugins",
+  "kind": "effect",
+  "style": "compressor",
+  "tags": [
+    "a-type",
+    "enhancer",
+    "band-splitting",
+    "compander",
+    "dynamics"
+  ],
+  "license": "MIT",
+  "summary": "Four-band, level-dependent dynamic enhancer with Excite, Air, and Expand controls in the A-type band-splitting compander tradition.",
+  "asset_pattern": "Sosa-A-Type-*-mpc-armv7.zip"
+}
