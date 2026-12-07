@@ -4,6 +4,8 @@
     gen_vst.py <port>/vst.json            -> <port>/build/params.h, skin/<vendor> - VST - <name>/, pluginlist-entry.xml
     gen_vst.py <port>/vst.json --shell    print the build settings as shell variables (for build_port.sh)
     gen_vst.py <port>/vst.json --params-h only <port>/build/params.h (no skin; for tools/test_port.sh)
+    SKIN_PREVIEW=<dir> gen_vst.py ...     also write <dir>/page_N.png: every page at the parameter defaults
+                                          (tools/studio.py preview; SKIN_PREVIEW_TOUCH=1 outlines the touch boxes)
 
 vst.json (paths are relative to the vst.json's folder):
     {
@@ -30,7 +32,12 @@ vst.json (paths are relative to the vst.json's folder):
                                                  #   (HAS_LFO_BPM: host tempo as "lfo_bpm"; HAS_TRANSPORT: play/stop as "transport";
                                                  #   HAS_SONG_POS: the engine's song_pos(ppq, bpm, playing, frames) every block, for a MIDI generator)
                                                  #   (HAS_DISPLAY_REV: the DSP changes values by itself; the wrapper polls its "display_rev" and
-                                                 #   refreshes the host; PARAM_TEXT_MAX: readout length, default 24; STATE_MAX: state chunk bytes, default 8192
+                                                 #   refreshes the host, every DISPLAY_REV_MS, default 100; PARAM_TEXT_MAX: readout length, default 24; STATE_MAX: state chunk bytes, default 8192;
+                                                 #   ON_NO_UPDATE_PREFIX, LIT_UPDATE_ON_TEXT_POLL: fewer UpdateDisplays from a playing screen
+                                                 #   (ON_NO_UPDATE_PREFIX a C string literal: "ON_NO_UPDATE_PREFIX": "\\"ph_\\"");
+                                                 #   ECHO_GUARD_POLLED_ONLY (default 1; 0: as before 2026-11-29): unpolled list tiles act at every
+                                                 #   touch, debounced by TILE_DEBOUNCE_MS (0 on armv7, 150 on aarch64 Linux); OPTION_ANSWER_INDEX: a numeric
+                                                 #   option answer is an index first; NO_ENGINE_CHANGED: no mpc_engine_changed hook (Apple builds)
                                                  #   -- see wrapper/vst2_wrap.c and docs/PORTING.md)
       "build": {"root": "..", "sources": ["src/engine.c"], "cflags": ["-Isrc"], "libs": ["-lm"]}
                                                  #   "cflags_arm": [..] -- extra flags for the armhf device build only (not the x86 host test), e.g. ["-mfpu=neon"]
@@ -38,6 +45,10 @@ vst.json (paths are relative to the vst.json's folder):
       "sample_page": {"dial": "preset", "banks": [{"name": "AMP", "knobs": ["gain", "bass", "treble"]}],
                       "lines": [{"key": "status", "size": 2, "label": false, "color": "#22e6ff"}], "fps": 15},
                                                  # optional: a page on the MPC Sample's screen (wrapper/sample_page.h; sample_lines())
+      "knob_fx": {"knobs": ["gain", {"key": "bass", "label": "Low"}, null], "shift_knobs": [...], "short_name": "Amp"},
+                                                 # optional: what the MPC Sample's three knobs control when the effect is a Knob FX
+                                                 # (1.4+; knob_fx()). Without it, an effect's first sample_page bank goes on the
+                                                 # knobs and its second on SHIFT
       "targets": ["armv7", "aarch64"],           # optional: device builds tools/build_port.sh makes (default ["armv7"] = Gen1 MPC / Force;
                                                  #   aarch64 = Gen2, docs/GEN2.md). `build_port.sh vst.json aarch64` builds just one.
     }
@@ -210,8 +221,11 @@ def gen_params(cfg, params, out, shown=None):
         # write broke Q-Links on the automation screen (docs/NOTES.md, 2026-10-21). Polled readouts refresh on their own.
         refresh = int(bool(p.get("refresh_display")))
         # MPC delivers one tap on a drawn button as two presses 30-140 ms apart (the finger going down and lifting; Live III, 2026-10-30), so a
-        # momentary param ignores a second press within debounce_ms (default 250) of the last one it acted on; "debounce_ms": 0 turns it off
-        debounce = int(p.get("debounce_ms", 250 if p.get("momentary") else 0))
+        # momentary param ignores a second press within debounce_ms (default 250) of the last one it acted on; "debounce_ms": 0 turns it off.
+        # An unpolled list tile (a "display":"string" param not polled) without "debounce_ms" gets -1: the wrapper's TILE_DEBOUNCE_MS, 0 on
+        # Gen1 (armv7), 150 on Gen2 (aarch64 Linux), since ECHO_GUARD_POLLED_ONLY (default 1) takes it out of the echo guard, which had caught
+        # that second press.
+        debounce = int(p.get("debounce_ms", 250 if p.get("momentary") else -1 if is_str and no_poll else 0))
         # "automatable": false -- effCanBeAutomated answers no, so MPC keeps the param out of its automation lists and lanes (UI plumbing:
         # a browser, page or prev/next buttons, a readout). MPC caches the answer at load: turning it off later drops lanes saved projects have.
         auto = int(p.get("automatable", True) is not False)
@@ -343,6 +357,57 @@ def cc_lines(cfg, params, key_to_index):
     return out
 
 
+def knob_fx(cfg, params):
+    """The MPC Sample's Knob FX mapping for plugin.json (Akai's SDK, docs/knob-fx.md; MPC Sample 1.4+): {"knobs": [...],
+    "shiftKnobs": [...], "shortName"?}, each knob {"parameter": <VST index>, "label": ...} or {} (unassigned), or None.
+    vst.json "knob_fx" sets it: "knobs" and "shift_knobs", up to 3 each, a param key, {"key", "label"} or null, and
+    "short_name" (12 characters at most). Without "knob_fx", an effect with a "sample_page" gets its first bank on the knobs
+    and its second (if any) on SHIFT, so the knobs match the page's K1-K3; anything else gets None (the Sample then puts
+    params 0-5 on the knobs). A label defaults to the param's name; keep it to about 8 characters."""
+    if not cfg.get("effect"):
+        return None
+    k2i = {p["key"]: i for i, p in enumerate(params)}
+    kf = cfg.get("knob_fx")
+    if kf is None:
+        banks = (cfg.get("sample_page") or {}).get("banks") or []
+        if not banks:
+            return None
+        kf = {"knobs": banks[0].get("knobs") or []}
+        if len(banks) > 1:
+            kf["shift_knobs"] = banks[1].get("knobs") or []
+    if not isinstance(kf, dict) or set(kf) - {"knobs", "shift_knobs", "short_name"}:
+        raise SystemExit("vst.json knob_fx: an object with \"knobs\", \"shift_knobs\" and \"short_name\" only")
+    def knob(k, where):
+        if not k:
+            return {}
+        label = None
+        if isinstance(k, dict):
+            if set(k) - {"key", "label"} or not k.get("key"):
+                raise SystemExit("vst.json knob_fx %s: %r needs a \"key\" (and an optional \"label\")" % (where, k))
+            k, label = k["key"], k.get("label")
+        if k not in k2i:
+            raise SystemExit("vst.json knob_fx %s: %r is not a parameter" % (where, k))
+        q = params[k2i[k]]
+        if q.get("momentary") or q.get("display") == "string" or q.get("step_of"):
+            raise SystemExit("vst.json knob_fx %s: %r is a trigger or a readout, not a knob" % (where, k))
+        return {"parameter": k2i[k], "label": str(label or q.get("name") or k)}
+    out = {}
+    for src, dst in (("knobs", "knobs"), ("shift_knobs", "shiftKnobs")):
+        ks = kf.get(src)
+        if ks is None:
+            continue
+        if not isinstance(ks, list) or len(ks) > 3:
+            raise SystemExit("vst.json knob_fx %s: a list of at most 3" % src)
+        out[dst] = [knob(k, src) for k in ks]
+        while out[dst] and not out[dst][-1]:
+            out[dst].pop()
+    if kf.get("short_name"):
+        if len(str(kf["short_name"])) > 12:
+            raise SystemExit("vst.json knob_fx short_name: 12 characters at most (the Sample never cuts it)")
+        out["shortName"] = str(kf["short_name"])
+    return out or None
+
+
 def sample_lines(cfg, params, key_to_index):
     """vst.json "sample_page": the port's own page on the MPC Sample (wrapper/sample_page.h; needs
     mpc-addin-sample-draw-handler on the device, and is inert anywhere else):
@@ -455,6 +520,13 @@ def main():
     if sys.argv[2:] == ["--params-h"]:
         return
     open(os.path.join(build, "pluginlist-entry.xml"), "w").write(entry(cfg) + "\n")
+    kfx, kfx_path = knob_fx(cfg, plist), os.path.join(build, "knob-fx.json")   # release.py adds it to plugin.json
+    if kfx:
+        open(kfx_path, "w").write(json.dumps(kfx, indent=2) + "\n")
+        print("knob-fx.json: " + ", ".join("%s %s" % (w, " ".join("[%d] %s" % (k["parameter"], k["label"]) if k else "-" for k in kfx[w]))
+                                          for w in ("knobs", "shiftKnobs") if w in kfx))
+    elif os.path.exists(kfx_path):
+        os.remove(kfx_path)
     if cfg.get("custom_skin"):   # the port builds its own skin folder (e.g. from data it can't ship): nothing more to do
         print("custom_skin: the port builds its skin")
         return
@@ -480,6 +552,14 @@ def main():
     if cfg.get("skin_post"):   # the port's own TUI.json touch-ups; a non-zero exit fails the build
         import subprocess
         subprocess.run([sys.executable, os.path.join(here, cfg["skin_post"]), skin], cwd=here, check=True)
+    if os.environ.get("SKIN_PREVIEW"):   # offline pictures of every page at the parameter defaults (tools/studio.py preview)
+        import studio
+        pv = os.path.abspath(os.environ["SKIN_PREVIEW"])
+        os.makedirs(pv, exist_ok=True)
+        for out, name in studio.preview(skin if os.path.exists(os.path.join(skin, "TUI.json")) else os.path.join(skin, "Plugin Skins"),
+                                        os.path.join(pv, "page_%d.png"), plist=plist,
+                                        touch=os.environ.get("SKIN_PREVIEW_TOUCH") == "1"):
+            print("preview:", out, name)
     if cfg.get("tile"):   # the browser tile only does something with a preset to open: ship a Default one with it
         import xpl
         print("tile:", xpl.write_tile(os.path.join(here, cfg["tile"]), skin))

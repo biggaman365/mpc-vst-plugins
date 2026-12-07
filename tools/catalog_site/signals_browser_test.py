@@ -87,9 +87,24 @@ with sync_playwright() as p:
     pg.click('[data-plat="sample"]'); pg.wait_for_timeout(200)
     sv = pg.locator("#grid article.card h2").all_inner_texts()
     check("MPC Sample view: a plugin someone reported working on a Sample is listed, Gen2 plugins without such evidence are not",
-          "TESTED TWO" in sv and "TEST SYNTH" not in sv and "SAMPLE ONLY" in sv, sv)
+          "TESTED TWO" in sv and "TEST SYNTH" not in sv, sv)
+    pg.click("#tab-addin"); pg.wait_for_timeout(100)
+    check("MPC Sample view: the addin made for the Sample is under Addins", "SAMPLE ONLY" in pg.locator("#grid article.card h2").all_inner_texts())
+    pg.click("#tab-plugins"); pg.wait_for_timeout(100)
     pg.click('[data-plat=""]'); pg.wait_for_timeout(100)
     ctx.close()
+    # 1b. Recommended adds a trending boost: 2.5 per person who reported working in the last 7 days, at most 6 people; no "recent" field = no boost
+    def rec_order(recent, cap_case=False):
+        sv = Service(); sv.counts["pack-seq"] = {"working": 1, "likes": 0, "versions": {}}
+        if recent is not None: sv.counts["pack-seq"]["recent"] = recent
+        c2, p2, _, _ = page(b, sv, query="?tab=all")
+        sc = p2.evaluate("() => [window.communityScore({id:'pack-seq', versions:[]}), window.communityScore({id:'pack-kick', versions:[]})]")
+        c2.close(); return sc
+    base, boosted, capped = rec_order(None), rec_order(3), rec_order(50)
+    check("trending: without a recent field the score is the old one", base[0] == 0.25, base)
+    check("trending: 3 recent reporters add 7.5", abs(boosted[0] - 7.75) < 1e-9, boosted)
+    check("trending: capped at 6 people (15 points) however many", abs(capped[0] - 15.25) < 1e-9, capped)
+    check("trending: a plugin with fresh reports passes an older one with more total reports", boosted[0] > boosted[1] > base[0], (base, boosted))
     # 2. signed out: header button, strip placement, counts, sorts
     svc = Service(); ctx, pg, errs, gh = page(b, svc)
     check("Sign in is a button in the sticky header", pg.locator(".bar #sig-in").is_visible())
@@ -103,7 +118,7 @@ with sync_playwright() as p:
     check("the count says it is not verification", "not hardware verification" in row.locator(".sig-n").get_attribute("title"))
     card = pg.locator("article.card", has=row)
     order = card.evaluate("el => [...el.children].map(c => c.className.split(' ')[0] || c.tagName.toLowerCase())")
-    check("the strip comes right after the title bar and before the tag chips", order.index("sig") == order.index("header") + 1 and order[order.index("sig") + 1] == "tags", order)
+    check("the strip comes right after the title bar and its badge row (#941) and before the tag chips", order.index("sig") == (order.index("metarow") if "metarow" in order else order.index("header")) + 1 and order[order.index("sig") + 1] == "tags", order)
     check("the title bar is above it and the tags below it", box(card.locator("header"))["y"] < box(row)["y"] < box(card.locator(".tags"))["y"])
     check("a plugin without reports shows zero", "0" in pg.locator('.sig[data-sig="old-catalog"] .sig-n').inner_text())
     check("sort options appear", "Most reported working" in pg.locator("#sort").inner_text() and "Most liked" in pg.locator("#sort").inner_text())
@@ -225,7 +240,7 @@ with sync_playwright() as p:
     check("its tooltip names the plugin that has the most reports", "Pack Kick" in cs.locator(".sig-n").get_attribute("title"))
     check("the collection strip shows its most downloaded member's downloads, not the sum", "40" in cs.inner_text() and "55" not in cs.inner_text(), cs.inner_text())
     ccard = pg.locator("article.card.coll", has=cs); order = ccard.evaluate("el => [...el.children].map(c => c.className.split(' ')[0] || c.tagName.toLowerCase())")
-    check("the strip sits between the title bar and the tag chips", order.index("sig") == order.index("header") + 1 and order[order.index("sig") + 1] == "tags", order)
+    check("the strip sits between the title bar (and its badge row) and the tag chips", order.index("sig") == (order.index("metarow") if "metarow" in order else order.index("header")) + 1 and order[order.index("sig") + 1] == "tags", order)
     pg.select_option("#sort", "working"); pg.wait_for_timeout(100)
     ns = pg.locator("#grid article.card h2").all_inner_texts()
     check("Most reported working places the collection by its best plugin (12, then 7, then 5)", ns.index("TESTED TWO") < ns.index("TEST SYNTH") < ns.index("ACME PACK"), ns)
@@ -281,6 +296,35 @@ with sync_playwright() as p:
     check("service down: no extra sorts, Sign in still offered, no errors", "Most liked" not in pg.locator("#sort").inner_text() and pg.locator("#sig-in").is_visible() and not errs, errs)
     pg.locator('a[data-open="test-synth"]').first.click(); pg.wait_for_timeout(300)
     check("service down: popup opens without a Community section", pg.locator("#modal-body .sig-detail").count() == 0 and pg.locator("#modal-body h2").count() == 1)
+    ctx.close()
+    # 9b. a prefilled report from the Plugin Manager's web page (plugin-manager#65): #p=<id>&report=<version>&rdev=<device>
+    H = "#p=test-synth&report=1.0.0&rdev=Force"
+    svc = Service(); ctx, pg, errs, gh = page(b, svc, hash_=H, signed_in=True); pg.wait_for_timeout(300)
+    check("prefill, signed in: the report dialog opens by itself", pg.locator("#sig-form").is_visible() and "TEST SYNTH" in pg.locator("#sig-dialog h2").inner_text().upper())
+    check("prefill: the version and device are the MPC's", pg.locator('#sig-form select[name=version]').input_value() == "1.0.0" and pg.locator('#sig-form select[name=device]').input_value() == "Force")
+    check("prefill: it says where they came from and asks for the OS", "Plugin Manager" in pg.locator("#sig-dialog").inner_text() and "MPC OS" in pg.locator("#sig-dialog").inner_text())
+    check("prefill: nothing is sent before Send", not any(c[1] == "/api/working" for c in svc.calls))
+    pg.fill('#sig-form input[name=os]', "3.10.1"); pg.locator('#sig-form button[type=submit]').click(); pg.wait_for_timeout(300)
+    sent = [json.loads(c[2]) for c in svc.calls if c[0] == "POST" and c[1] == "/api/working"]
+    check("prefill: Send sends the prefilled report", sent == [{"plugin": "test-synth", "version": "1.0.0", "device": "Force", "os": "3.10.1"}], sent)
+    check("prefill: no stash is left once used", pg.evaluate("localStorage.getItem('openmpc-signals-pending')") is None)
+    check("prefill: no page errors", not errs, errs)
+    ctx.close()
+    svc = Service(); ctx, pg, errs, gh = page(b, svc, hash_=H)
+    check("prefill, signed out: the sign-in dialog opens", pg.locator("[data-sig-provider]").count() == 3 and pg.locator("#sig-form").count() == 0)
+    pg.goto("about:blank"); pg.goto(URL + "#ott=abc"); pg.wait_for_timeout(500)   # a full load, as when the Worker returns to the bare page address with the one-time token
+    check("prefill: after sign-in the report dialog opens with the stashed values", pg.locator("#sig-form").is_visible() and pg.locator('#sig-form select[name=version]').input_value() == "1.0.0"
+          and pg.locator('#sig-form select[name=device]').input_value() == "Force", pg.locator("#sig-dialog").inner_text() if pg.locator("#sig-dialog").count() else "")
+    ctx.close()
+    svc = Service(); ctx, pg, errs, gh = page(b, svc, hash_="#ott=abc")
+    check("a plain sign-in opens no report dialog", pg.locator("#sig-form").count() == 0)
+    ctx.close()
+    svc = Service(); ctx, pg, errs, gh = page(b, svc, hash_="#p=test-synth&report=9.9.9&rdev=Toaster", signed_in=True); pg.wait_for_timeout(300)
+    check("prefill: a version the catalog lacks and an unknown device are not forced in", pg.locator("#sig-form").is_visible() and "not in the catalog" in pg.locator("#sig-dialog").inner_text()
+          and pg.locator('#sig-form select[name=device]').input_value() != "Toaster")
+    ctx.close()
+    svc = Service(); ctx, pg, errs, gh = page(b, svc, hash_="#p=no-such-plugin&report=1.0.0", signed_in=True); pg.wait_for_timeout(300)
+    check("prefill: an unknown plugin opens nothing", pg.locator("#sig-dialog[open]").count() == 0 and not errs, errs)
     ctx.close()
     # 10. text from outside is escaped
     svc = Service(); svc.me = {"user": {"id": "u1", "name": "<img src=x onerror=window.__x=1>"}, "likes": [], "reports": [{"plugin_id": "test-synth", "version": "1.1.0", "device": "<b>d</b>", "os": "<i>o</i>"}]}

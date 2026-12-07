@@ -136,8 +136,11 @@ look -- yellow chassis, red buttons, dark knobs -- see mpc-vst/docs/NOTES.md). N
 from: pick theme colours on purpose instead of leaving the default.
 
 `gen_vst.py` runs `tools/skin_check.py` on every built skin: `warning: skin:` lines name overlapping touch boxes (TOUCH:
-narrow with `bw=` or move), boxes past 1280x628 (EDGE) and Q-Links on parameters the page doesn't show (QLINK). Fix them.
-Check offline before deploying: composite TUI.json + PNGs into a preview image (`tools/studio.py preview`)
+narrow with `bw=` or move), boxes past 1280x628 (EDGE), Q-Links on parameters the page doesn't show (QLINK), names running into other names or
+knobs (TEXT) and art text under a knob's body (INK). Fix them.
+Check offline before deploying: composite TUI.json + PNGs into a preview image (`tools/studio.py preview`; `--params`
+shows the defaults, `SKIN_PREVIEW=<dir>` on gen_vst.py writes it every build). From a hardware panel photo,
+`tools/panel_import.py` writes a first layout with a knob on each control it finds
 and look at it -- and if the app has a real screenshot/mockup (its `docs/*.png`, or its own shadow
 page's look), compare against *that*, not just "does this look like a plausible skin". Skin-only changes
 need no restart.
@@ -184,6 +187,12 @@ Parameter entries feeding `gen_vst.py` (`tools/params.py` format) can carry:
   on each one, which broke Q-Links on the automation screen (NOTES 2026-10-21). Polled readouts catch up within 100 ms.
   A param that other unpolled text depends on (a machine selector behind `dynamic_name` labels, a `"poll": false`
   readout bound with `get=`, or a `when=` panel that follows a param the engine derives from this one) takes `"refresh_display": true` to ask for one on its writes. `step_of` buttons always ask.
+- Each UpdateDisplay also restarts MPC's PRESET drawer. A screen that lights tiles or changes text while playing (a
+  playhead) can keep it from opening: `"defines"` `ON_NO_UPDATE_PREFIX` (tiles with that key prefix report by automate
+  only) and `LIT_UPDATE_ON_TEXT_POLL` (one UpdateDisplay 100 ms after the first change) bring it to one a bar or less.
+  `ECHO_GUARD_POLLED_ONLY` (on by default since 2026-11-29) lets `"poll": false` list tiles act at every touch, debounced by
+  `TILE_DEBOUNCE_MS` (0 on Gen1, 150 ms on Gen2, a margin from one Live III trace that may need adjusting); `OPTION_ANSWER_INDEX` reads a numeric option
+  answer as an index first (docs/PORTING.md section 2).
 - `"automatable": false` -- `param_t.automatable`: `effCanBeAutomated` says no, keeping UI plumbing (browsers, page and prev/next
   buttons, readouts) out of MPC's automation lists. MPC caches it at load, so turning it off later drops saved lanes; Q-Link/CC
   response of such a param is not yet checked on a device (docs/PORTING.md section 2).
@@ -217,10 +226,12 @@ The host test checks names, picking and the host redraw. A re-pick of the curren
 The MPC Sample's UI shows no plugin skin. vst.json `"sample_page"` gives a wrapper port its own 320x240 page through
 mpc-addin-sample-draw-handler (`wrapper/sample_page.h`): a `"dial"` param, K1-K3 `"banks"` with pickup, `"lines"` readouts,
 and the engine's optional `mpc_engine_sample_draw()` for the rest (no engine lock: read state as a screen thread would).
-Inert on every other device. The page opens at effMainsChanged (not for scan/probe instances) and posts its changes to the
+Inert on every other device. The page opens on the first audio block after effMainsChanged (not for scan/probe instances, nor
+the idle second instance MPC Sample 1.4 makes of a pad's Knob FX) and posts its changes to the
 next audio block. Offline checks: `tools/test_sample_page.sh <vst.json>` (TSan, a stand-in draw handler), and a stand-in
 "MPC Sample" host with the addin preloaded and `MPC_SDRAW_TEST_FB` as the screen (docs/PORTING.md). The desktop VST3
-wrapper ignores it.
+wrapper ignores it. As a Knob FX on MPC Sample 1.4, an effect's three knobs (and SHIFT) follow vst.json `"knob_fx"`, or else
+the page's first two banks: `gen_vst.py` writes `build/knob-fx.json` and `release.py` puts it in `plugin.json` (PORTING.md).
 
 ## MIDI control and the engine lock
 CC 20-35 drive the first page's Q-Links, NRPN n sets parameter n (vst.json `"cc"`/`"nrpn": false` to turn off; the
@@ -277,6 +288,10 @@ docs/SKIN_VARIANTS.md.
 - `tools/screenshot.sh <ssh target> out.png [--plugin]`: a screenshot of what the device shows now (read-only DRM grab; NOTES.md).
 - `tools/probe_device.sh` (read-only): arch, CPU, audio workers, plugin formats. VST3 is **not** compiled into MPC OS
   (Force, 2026-09-24): don't build VST3 ports.
+- `poc/alsatrace/` (`build.sh`, `test.sh`): a log-only addin that records every ALSA PCM call MPC makes (open, hw/sw params,
+  start/drop, per-period counts) to `/tmp/alsatrace.log`, for working out what an audio addin must answer; install, reproduce,
+  uninstall (each restarts MPC, so ask). The log appears once MPC opens audio, about 30 s after the restart. `build/tools/mpc_negotiate`
+  replays MPC's negotiation against any PCM name on the device (NOTES.md 2026-11-22).
 
 ## Catalog
 Every release must be catalog-conformant: `tools/release.py ... --repo owner/name --license <SPDX> [--id x] [--requires "..."] [--depends <id>[>=X.Y.Z]] [--conflicts <id>]`
@@ -319,7 +334,7 @@ A change is not done until the docs it touches are updated in the same PR (CLAUD
 | a vst.json key, `defines` option, `params.json` field or layout.conf widget | `tools/gen_vst.py` / `tools/shadow_skin.py` docstring, `docs/PORTING.md` checklist, this skill |
 | the wrapper or the engine contract (`wrapper/`) | `wrapper/engine.h` comment, `docs/NOTES.md`, README "What you can build" / `docs/COMPATIBILITY.md` limitations, PORTING if ports must act; a change to what `vst2_wrap.c` does for ports (a new `defines` option, param field) also asks whether `vst3_wrap.c` needs it (docs/DESKTOP_VST3.md) |
 | a build, toolchain, release or installer step | `docs/RELEASING.md`, `docs/PORTING.md`, `tools/*.sh` header comments, this skill's Pipeline |
-| the catalog, a registry field or a release check | `docs/CATALOG.md`, `docs/CATALOG_SPEC.md`, `catalog/README.md`, `docs/ROADMAP.md` |
+| the catalog, a registry field or a release check | `docs/CATALOG.md`, `docs/CATALOG_SPEC.md`, `catalog/README.md`, `docs/ROADMAP.md`, `docs/CATALOG_REVIEW.md` checklist if reviewers must check it |
 | a feature shipped or a limitation fixed | `docs/ROADMAP.md` (Done), README, and remove the now-false limitation line |
 | a new tool or script | its header comment, this skill, README if users run it |
 | a gotcha you hit twice | "Gotchas" or "Agent habits" above |

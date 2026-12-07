@@ -26,7 +26,7 @@ MPC OS 2.x skin plan is in [OS2_SKINS.md](OS2_SKINS.md); Gen2 is in [GEN2.md](GE
 - **A plugin shows no skin (just "Load Plugin") when its folder isn't a content location.** On MPC OS 3.9.1 and 3.10.0, MPC finds a
   plugin's skin only through a `Synths` folder listed under `SynthContentLocations` in `MPC.settings`. On 3.10.1+ it also looks in
   the `VST2 Plugins` folder, by name: it builds `<Manufacturer> - VST - <Name>` from strings in the binary and looks for `Plugin Skins`
-  there (SDK docs/plugin-folder-format.md:7-25, docs/ui-reference.md:68-81, SDK commit febd2ca, vendored at
+  there (SDK docs/plugin-folder-format.md:7-25, docs/ui-reference.md:68-81, SDK 1.1 (commit c2a720c), vendored at
   `vendor/mpc-plugin-builder-sdk`; our device note: NOTES.md 2026-10-31). A stale copy in a `Synths` folder can still win on 3.10.1
   (NOTES.md 2026-11-02). The plugin still loads from its `file=` path, so
   it works but looks bare. Install into a listed folder (the installers warn when the target isn't one: `install.sh -t <folder>`),
@@ -129,7 +129,8 @@ screen shows. If you are comfortable in a terminal and on 2.x, the output of thi
 - `tools/mpc310_on_391/`: a USB stick that runs the MPC 3.10 app on an MPC Live III that stays on MPC OS 3.9.1 (which
   keeps the USB-script route developers use for SSH). Built on your computer from Akai's two official Gen2 update
   images; nothing from Akai is in the repo. See [its README](../tools/mpc310_on_391/README.md).
-- `tools/skin_check.py`: checks a built skin for overlapping touch areas, controls off the screen, Q-Links on hidden
+- `tools/skin_check.py`: checks a built skin for overlapping touch areas, names running into names or knobs, art text
+  under knobs, controls off the screen, Q-Links on hidden
   parameters and switches missing options; `gen_vst.py` runs it after every build.
 - `tools/studio.py` + `tools/skin_template.svg`: the skin studio. Auto-layout from a port's
   parameters, a browser editor (`studio.py serve`, `tools/studio_web/`, started by the `SkinStudio.*` launchers), an

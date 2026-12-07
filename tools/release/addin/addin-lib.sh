@@ -50,7 +50,9 @@ resolve_dropin_root() {   # service
     if [ -f "$SYSTEMD_ROOT/run/systemd/system/$1.service.d/$DROPIN_NAME" ]; then DROPIN_ROOT=/run; return; fi
     if [ -n "$up" ]; then DROPIN_ROOT=/etc; ETC_UPPER=$up
     elif ! root_ro || etc_overlay_rw; then DROPIN_ROOT=/etc
-    elif remount_root rw; then remount_root ro; DROPIN_ROOT=/etc
+    elif remount_root rw; then
+        remount_root ro || echo "warning: / is still writable; it is read-only again after a reboot" >&2
+        DROPIN_ROOT=/etc
     else DROPIN_ROOT=/run; fi
 }
 writable() {   # file: can it be replaced? A probe file, since busybox's [ -w ] says yes to root on a read-only mount
@@ -140,9 +142,18 @@ check_lib() {   # service: refuse a shared drop-in written by a newer installer,
     [ "$v" -le "$ADDIN_LIB_VERSION" ] || die "$(ours "$1") was written by a newer addin installer (format $v, this one is $ADDIN_LIB_VERSION): install a newer release of this addin"
 }
 
+# A file seen through a stacked read-only /etc, as it is in the writable layer (where it can be edited and persists), if it is there.
+# Needed when another addin's drop-in (hwremap.conf on a Force) sets LD_PRELOAD and sorts after ours: systemd reads it last, so it
+# replaces our list entirely and the only way to load an addin is to edit that file (Force 3.10.1, device 2026-11-25).
+upper_of() {   # file
+    [ -n "$ETC_UPPER" ] || { echo "$1"; return; }
+    rel=${1#"$SYSTEMD_ROOT"/etc/}
+    if [ "$rel" != "$1" ] && [ -f "$SYSTEMD_ROOT$ETC_UPPER/$rel" ]; then echo "$SYSTEMD_ROOT$ETC_UPPER/$rel"; else echo "$1"; fi
+}
 edits_in_place() { [ -n "$2" ] && [ "$2" != "$(ours "$1")" ] && writable "$2"; }   # service unit
 
 preload_add() {   # service unit so
+    [ -z "$2" ] || set -- "$1" "$(upper_of "$2")" "$3"
     if edits_in_place "$1" "$2"; then
         bak="$2.bak-mpc-addins"   # the first edit keeps a backup
         [ -f "$bak" ] || cp "$2" "$bak"
@@ -150,6 +161,7 @@ preload_add() {   # service unit so
         edit_preload "$2" add "$3"
         grep -qF "$3" "$2" || { mv "$2.prev" "$2"; echo "error: editing $2 failed; restored" >&2; exit 1; }
         rm -f "$2.prev"
+        etc_refresh
     else
         f=$(ours "$1")
         was_ro=0; [ "$DROPIN_ROOT" = /etc ] && [ -z "$ETC_UPPER" ] && root_ro && ! etc_overlay_rw && was_ro=1
@@ -166,8 +178,10 @@ preload_remove() {   # service so: out of every writable file that lists it, the
     o=$(ours "$1")
     for d in $UNIT_DIRS; do
         for f in "$SYSTEMD_ROOT$d/$1.service" "$SYSTEMD_ROOT$d/$1.service.d/"*.conf; do
-            [ -f "$f" ] && [ "$f" != "$o" ] && [ "$f" != "$(ours_logical "$1")" ] && grep -qF "$2" "$f" || continue
-            if writable "$f"; then edit_preload "$f" remove "$2"; else echo "warning: $f lists $2 but is read-only" >&2; fi
+            [ -f "$f" ] && [ "$f" != "$o" ] && [ "$f" != "$(ours_logical "$1")" ] || continue
+            wf=$(upper_of "$f")   # a stacked /etc shows its old copy until the cache is dropped: look in the writable layer
+            grep -qF "$2" "$wf" || continue
+            if writable "$wf"; then edit_preload "$wf" remove "$2"; etc_refresh; else echo "warning: $f lists $2 but is read-only" >&2; fi
         done
     done
     if [ -f "$o" ]; then
@@ -182,7 +196,8 @@ preload_remove() {   # service so: out of every writable file that lists it, the
 # After a reboot. Where /etc is an overlay that systemd mounts itself (etc.mount, a few seconds into boot, on MPC OS 3.x),
 # systemd has read its units before the drop-in above is visible: MPC's first start after a boot runs without the addins
 # until something reloads systemd (docs/ADDINS.md, "After a reboot"). A small unit on the root filesystem, pulled in by
-# MPC's service, reloads systemd once /etc is mounted and before MPC starts. It does nothing while there is no drop-in.
+# MPC's service, reloads systemd once /etc is mounted and before MPC starts. It does nothing while the service has no drop-in.
+# It is needed while any drop-in loads an addin: the shared one, or another file an addin was added to (hwremap.conf).
 # The root is mounted read-only, so writing it means a short remount; failing that, the installer warns and carries on.
 BOOT_UNIT=mpc-addins-reload.service
 BOOT_MARK="mpc-vst-plugins addin installer"
@@ -223,21 +238,34 @@ remount_root() {   # rw | ro (logged under test; ADDIN_REMOUNT_FAILS=1 simulates
     if [ -n "$ADDIN_INSTALL_TEST" ]; then
         echo "mount -o remount,$1 /" >> "${ADDIN_TEST_LOG:-/dev/null}"
         [ "$1" = rw ] && [ -n "${ADDIN_REMOUNT_FAILS:-}" ] && return 1
+        [ "$1" = ro ] && [ -n "${ADDIN_REMOUNT_RO_FAILS:-}" ] && return 1
         return 0
     fi
-    mount -o remount,"$1" /
+    [ "$1" = ro ] || { mount -o remount,rw /; return; }
+    # Read-only is refused (busy) while a process still has a file open for writing, as one can just after MPC restarts.
+    for _try in 1 2 3 4; do mount -o remount,ro / 2>/dev/null && return 0; sleep 1; done
+    mount -o remount,ro /
 }
 boot_unit_text() {   # service
     printf '[Unit]\nDescription=Reload systemd once /etc is mounted, so MPC starts with its addins (%s)\n' "$BOOT_MARK"
     printf '# /etc is an overlay mounted after systemd read its units: without a reload, the addins drop-in is not seen at boot.\n'
-    printf 'After=etc.mount\nBefore=%s.service\nConditionPathExists=/etc/systemd/system/%s.service.d/%s\n\n' "$1" "$1" "$DROPIN_NAME"
+    printf 'After=etc.mount\nBefore=%s.service\nConditionDirectoryNotEmpty=/etc/systemd/system/%s.service.d\n\n' "$1" "$1"
     printf '[Service]\nType=oneshot\nExecStart=-/bin/systemctl daemon-reload\nTimeoutStartSec=60\n'
 }
 boot_paths() {   # service: sets BU (the unit) and BW (its link in the service's .wants)
     BU="$SYSTEMD_ROOT/usr/lib/systemd/system/$BOOT_UNIT"; BW="$SYSTEMD_ROOT/usr/lib/systemd/system/$1.service.wants/$BOOT_UNIT"
 }
-boot_reload_add() {   # service: when the shared drop-in is in use on an /etc overlay
-    [ -f "$(ours "$1")" ] || return 0
+# Whether an addin still depends on a drop-in in /etc: the shared drop-in, or a drop-in there that preloads from the addins'
+# folder (the parent of this addin's own).
+etc_addins() {   # service
+    [ ! -f "$(ours "$1")" ] || return 0
+    for f in "$SYSTEMD_ROOT/etc/systemd/system/$1.service.d/"*.conf; do
+        [ -f "$f" ] && preload_of "$(upper_of "$f")" | tr ':' '\n' | grep -qF "${DIR%/*}/" && return 0
+    done
+    return 1
+}
+boot_reload_add() {   # service: while an addin is loaded from a drop-in on an /etc overlay
+    etc_addins "$1" || return 0
     etc_overlay_rw || [ -n "$ETC_UPPER" ] || return 0
     boot_paths "$1"
     if [ -f "$BU" ] && [ "$(cat "$BU")" = "$(boot_unit_text "$1")" ] && [ -L "$BW" ]; then return 0; fi
@@ -255,8 +283,8 @@ boot_reload_add() {   # service: when the shared drop-in is in use on an /etc ov
     sync
     [ $was_ro = 0 ] || remount_root ro || echo "warning: / is still writable; it is read-only again after a reboot" >&2
 }
-boot_reload_remove() {   # service: once the shared drop-in is gone (the last addin), take out the unit it wrote
-    [ ! -f "$(ours "$1")" ] || return 0
+boot_reload_remove() {   # service: once no drop-in loads an addin (the last one is gone), take out the unit it wrote
+    ! etc_addins "$1" || { boot_reload_add "$1"; return 0; }
     boot_paths "$1"
     [ -L "$BW" ] || { [ -f "$BU" ] && grep -qF "$BOOT_MARK" "$BU"; } || return 0
     was_ro=0; root_ro && was_ro=1
@@ -388,6 +416,69 @@ mockba_hook_remove() {   # so
     rm -f "$a/run_$ADDIN_ID.sh"; mockba_unarm "$1"
 }
 
+# Hakai's launcher. On Hakai the script MPC's service runs, /usr/bin/az01-launch-MPC, sets LD_PRELOAD itself (its own
+# libraries, then $CURSOR_SO) and so replaces the service's list: the drop-in above never reaches MPC
+# (jacob-sabella/mpc-addin-usb-audio#4 and mpc-addin-remote#7, HAKAI 3.9.1 and 3.10). Stock firmware has the same file without an LD_PRELOAD line, and is left
+# alone. Where the launcher sets it, the first assignment on each line also gets the addin's .so at the end of its value (a quoted
+# list gains " <so>", an unquoted one ":<so>"); uninstall takes out exactly that. A backup of the launcher is kept from
+# before the first edit (<launcher>.bak-mpc-addins), the edit is staged and renamed, and the root is remounted
+# writable around it. A Hakai update replaces the launcher: install the addin again afterwards (check_loaded warns).
+LAUNCHER="$SYSTEMD_ROOT/usr/bin/az01-launch-MPC"
+# An LD_PRELOAD assignment outside a comment, matched the way launcher_edit matches it (so FOO_LD_PRELOAD= is not one).
+launcher_sets_preload() {
+    [ -f "$LAUNCHER" ] && awk '!/^[[:space:]]*#/ && /(^|[[:space:];&|])(export[[:space:]]+)?LD_PRELOAD=/ { f = 1 } END { exit !f }' "$LAUNCHER"
+}
+# The launcher with the .so added to ("add") or taken out of ("remove") each LD_PRELOAD assignment, on stdout. Exits 3,
+# printing the line on stderr, when an assignment has a shape it cannot edit (an unclosed quote).
+launcher_edit() {   # mode so file
+    awk -v mode="$1" -v so="$2" '
+    function lit(s, a, b,   i, out) {   # s with every literal a replaced by b
+        out = ""
+        while ((i = index(s, a)) > 0) { out = out substr(s, 1, i - 1) b; s = substr(s, i + length(a)) }
+        return out s
+    }
+    /^[[:space:]]*#/ { print; next }
+    mode == "remove" { if (index($0, so)) { $0 = lit($0, " " so, ""); $0 = lit($0, ":" so, ""); $0 = lit($0, so, "") } print; next }
+    !match($0, /(^|[[:space:];&|])(export[[:space:]]+)?LD_PRELOAD=/) || index($0, so) { print; next }
+    {
+        p = RSTART + RLENGTH; pre = substr($0, 1, p - 1); rest = substr($0, p); q = substr(rest, 1, 1)
+        if (q == "\"" || q == "\047") {
+            e = index(substr(rest, 2), q)
+            if (!e) { print "cannot edit: " $0 > "/dev/stderr"; bad = 1; print; next }
+            val = substr(rest, 2, e - 1)
+            print pre q val (val == "" ? "" : " ") so q substr(rest, e + 2); next
+        }
+        if (match(rest, /[[:space:];&|]/)) { val = substr(rest, 1, RSTART - 1); post = substr(rest, RSTART) }
+        else { val = rest; post = "" }
+        print pre val (val == "" ? "" : ":") so post
+    }
+    END { if (bad) exit 3 }' "$3"
+}
+launcher_write() {   # mode so: edit the launcher in place (staged, renamed); fails without touching it
+    was_ro=0; root_ro && was_ro=1
+    if [ $was_ro = 1 ] && ! remount_root rw; then echo "warning: / could not be made writable, so $LAUNCHER was not edited" >&2; return 1; fi
+    r=0; f=$(readlink -f "$LAUNCHER" 2>/dev/null) || f=""; [ -n "$f" ] || f=$LAUNCHER   # a symlink: edit what it points to
+    if [ "$1" = add ] && [ ! -f "$f.bak-mpc-addins" ]; then cp -p "$f" "$f.bak-mpc-addins" || r=1; fi
+    if [ $r = 0 ] && cp -p "$f" "$f.new" && launcher_edit "$1" "$2" "$f" > "$f.new" && mv "$f.new" "$f"; then :
+    else r=1; rm -f "$f.new"; fi
+    sync
+    [ $was_ro = 0 ] || remount_root ro || echo "warning: / is still writable; it is read-only again after a reboot" >&2
+    return $r
+}
+launcher_add() {   # so
+    launcher_sets_preload || return 0
+    if launcher_write add "$1" && grep -qF "$1" "$LAUNCHER"; then
+        echo "  $LAUNCHER sets LD_PRELOAD itself (Hakai): it gains $1 too"
+    else
+        echo "warning: $LAUNCHER sets LD_PRELOAD itself and could not be edited: MPC starts without the addin. Add $1 to its LD_PRELOAD by hand (docs/ADDINS.md, Hakai)" >&2
+    fi
+}
+launcher_remove() {   # so
+    [ -f "$LAUNCHER" ] && grep -qF "$1" "$LAUNCHER" || return 0
+    launcher_write remove "$1" && ! grep -qF "$1" "$LAUNCHER" ||
+        echo "warning: $LAUNCHER still lists $1: take it out of its LD_PRELOAD by hand (docs/ADDINS.md, Hakai)" >&2
+}
+
 # After a restart: is the library in the environment of the MPC that came up? A mod's launcher can replace LD_PRELOAD
 # (see above), and then the addin is installed but silently not loaded. Waits for MPC for up to 40 s.
 check_loaded() {   # so
@@ -403,7 +494,7 @@ check_loaded() {   # so
     if [ -n "$pid" ] && tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep '^LD_PRELOAD=' | grep -qF "$1"; then
         echo "  checked: MPC loaded $(basename "$1")"
     else
-        echo "warning: MPC is running without $(basename "$1"): a launcher on this device replaces LD_PRELOAD. See docs/ADDINS.md (MockbaMod and other launchers)." >&2
+        echo "warning: MPC is running without $(basename "$1"): a launcher on this device replaces LD_PRELOAD. See docs/ADDINS.md (MockbaMod, Hakai and other launchers)." >&2
     fi
 }
 

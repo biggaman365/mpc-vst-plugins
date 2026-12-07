@@ -21,7 +21,9 @@ shown as one card on the site. A member entry sets
 "collection": "<id>"; it keeps its own release, versions, checks and tier. More than MAX_UNCOLLECTED entries from one repo by one
 author without a collection is a registry error. catalog.json gets a collections[] list (members, kind counts, best tier, total downloads).
 
-GITHUB_TOKEN (optional) raises the API rate limit. --check-registry only validates the registry files, and that no stray *.json sits beside them in catalog/ (for PRs).
+GITHUB_TOKEN (optional) raises the API rate limit. GitHub reads retry a server error (5xx, 429) or a timeout a few times. A plugin
+whose tested.json still can't be read keeps the test results of --previous (the published catalog.json, a path or URL), and its
+problem is marked "transient", so catalog_issues.py opens no issue for it. --check-registry only validates the registry files, and that no stray *.json sits beside them in catalog/ (for PRs).
 Standard library only. See docs/CATALOG.md and docs/CATALOG_SPEC.md.
 """
 import argparse
@@ -33,6 +35,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import zipfile
@@ -42,6 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import catalog_check  # noqa: E402
 import sdk_release  # noqa: E402
 import deps  # noqa: E402
+import catalog_listings  # noqa: E402
 
 ID = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 REPO = re.compile(r"[\w.-]+/[\w.-]+")
@@ -51,18 +55,25 @@ DISTRIBUTIONS = ("release", "build-yourself")
 # devices an entry can be limited to ("devices": [...]): only those get it offered. The MPC Sample (AC50) runs MPC OS on aarch64,
 # so it takes the Gen2 zip, but it is not a Gen2 MPC: addins written for its screen do nothing on a Live III (docs/CATALOG.md).
 DEVICES = {"mpc-sample": "MPC Sample"}
+# the fixed styles per kind (catalog/styles.json; "midi" is an instrument with role "midi"), 2026-11-23
+STYLES_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "catalog", "styles.json")
+STYLES = {k: [s["id"] for s in v] for k, v in json.load(open(STYLES_FILE))["styles"].items()} if os.path.isfile(STYLES_FILE) else {}
 BUILD_YOURSELF_FIELDS = ("requires_user_files", "build", "components")
 TAG_VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 ZIP_PATTERN = "*-mpc-armv7.zip"
 # "min_os": the author supports only this MPC OS and later (2026-11-13). "3.10.1": not offered on 3.9.1 and earlier, where the plugin
 # would install through the old Synths registration (the Plugin Manager hides it there; the site says "MPC OS 3.10.1 and later").
 MIN_OS = ("3.10.1",)
+# An entry limited to the MPC Sample alone ("devices": ["mpc-sample"]) uses min_os for the Sample's own firmware numbering instead
+# ("MPC Sample 1.3.0": not MPC OS 3.x): the author supports only that firmware line and later (2026-12-03). Clients that know the
+# Sample's version hide it on older firmware; the site says "MPC Sample firmware 1.4 and later".
+MIN_OS_SAMPLE = ("1.3", "1.4")
 # SPDX ids accepted as open source; anything else needs a human decision (edit this list in the PR that adds it).
 MAX_SUMMARY = 350   # characters; longer detail belongs in the repo README (docs/CATALOG.md)
 MAX_TAGS = 8
 MAX_UNCOLLECTED = 5   # entries one repo may list per author without a collection (docs/CATALOG.md, "Collections")
 COLLECTION_FIELDS = ("id", "title", "author", "repo", "summary")
-CATALOG_FILES = {"added.json", "apps.json", "confirmed.json", "downloads.json", "patches.json", "yanked.json"}   # the only JSON directly in catalog/; plugin entries live in plugins/
+CATALOG_FILES = {"added.json", "apps.json", "confirmed.json", "downloads.json", "patches.json", "alt_os.json", "styles.json", "yanked.json"}   # the only JSON directly in catalog/; plugin entries live in plugins/
 OPEN_LICENSES = {"MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Apache-2.0", "GPL-2.0-only", "GPL-2.0-or-later",
                  "GPL-3.0-only", "GPL-3.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0-only",
                  "LGPL-3.0-or-later", "AGPL-3.0-only", "AGPL-3.0-or-later", "MPL-2.0", "Unlicense", "CC0-1.0", "Zlib"}
@@ -104,7 +115,11 @@ def check_entry(e, fname=None):
     if "source_available" in e and not isinstance(e["source_available"], bool):
         p.append("source_available must be true or false")
     if "style" in e and not (isinstance(e["style"], str) and ID.fullmatch(e["style"])):
-        p.append("style must be a lowercase slug, e.g. sampler, synth, reverb")
+        p.append("style must be a lowercase slug, e.g. polysynth, drum-machine, reverb")
+    elif "style" in e and STYLES:
+        sk = "midi" if e.get("role") == "midi" else e.get("kind")
+        if sk in STYLES and e["style"] not in STYLES[sk]:
+            p.append("style %r is not one of the %s styles in catalog/styles.json: %s" % (e["style"], sk, ", ".join(STYLES[sk])))
     if "role" in e and not (e["role"] == "midi" and e.get("kind") == "instrument"):
         p.append("role must be \"midi\" and only on an instrument (a plugin that sends MIDI to other tracks instead of making sound)")
     if "tier" in e and e["tier"] != "experimental":
@@ -123,8 +138,13 @@ def check_entry(e, fname=None):
     if "devices" in e and not (isinstance(e["devices"], list) and e["devices"] and all(d in DEVICES for d in e["devices"])
                                and len(set(e["devices"])) == len(e["devices"])):
         p.append("devices must list the only devices it is for, from: %s (leave it out for every MPC)" % ", ".join(DEVICES))
-    if "min_os" in e and e["min_os"] not in MIN_OS:
-        p.append("min_os must be one of %s (leave it out to support every MPC OS the build runs on)" % ", ".join(MIN_OS))
+    if "min_os" in e:
+        sample_only = e.get("devices") == ["mpc-sample"]
+        ok = MIN_OS_SAMPLE if sample_only else MIN_OS
+        if e["min_os"] not in ok:
+            p.append("min_os must be one of %s%s (leave it out to support every %s the build runs on)" % (
+                ", ".join(ok), " for an entry limited to the MPC Sample (its firmware, not MPC OS)" if sample_only else "",
+                "firmware" if sample_only else "MPC OS"))
     if "tags" in e and not (isinstance(e["tags"], list) and all(isinstance(t, str) and ID.fullmatch(t) for t in e["tags"])):
         p.append("tags must be a list of lowercase slugs")
     elif len(e.get("tags", [])) > MAX_TAGS:
@@ -255,6 +275,13 @@ def breakage_of(entry, latest, raw, confirmed, now, team_replied=None):
     return None
 
 
+ATTRIBUTION = {   # 2026-11-23 (docs/CATALOG.md "Risks"): the published data's licence and credit line
+    "source": "OpenMPC", "url": "https://open-mpc.github.io", "license": "CC-BY-SA-4.0",
+    "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+    "text": "Plugin list data from OpenMPC (https://open-mpc.github.io), licensed CC BY-SA 4.0. Reuse terms: catalog/README.md",
+}
+
+
 BAR = {   # id -> what the author sees. Informational: it never hides or demotes a plugin (docs/CATALOG_QUALITY.md, step 1).
     "stable-release": "publish a stable (non-beta) release",
     "screenshot": "add a screenshot of the plugin screen to the registry entry",
@@ -339,6 +366,9 @@ def check_build_yourself(e):
             p.append("build.docs_url must be an https:// link (\"{tag}\" in it becomes the shown version's git tag)")
         if "needs" in b and not (isinstance(b["needs"], list) and all(_nonempty_str(n) for n in b["needs"])):
             p.append("build.needs must be a list of strings")
+        if "builds" in b and not (isinstance(b["builds"], list) and b["builds"] and len(set(b["builds"])) == len(b["builds"])
+                                  and all(x in ("armv7", "aarch64") for x in b["builds"])):
+            p.append("build.builds must be a non-empty list of \"armv7\" and/or \"aarch64\" (the builds the script makes), no repeats")
     comps = e.get("components")
     if comps is not None:
         if not (isinstance(comps, list) and comps):
@@ -530,6 +560,49 @@ def stray_files(catalog_dir):
             for f in sorted(glob.glob(os.path.join(catalog_dir, "*.json"))) if os.path.basename(f) not in CATALOG_FILES]
 
 
+RETRY_DELAYS = (5, 20, 60)   # seconds between tries of a GitHub read: 4 tries in all (tests set it to zeros)
+
+
+def transient(ex):
+    """An error a later try can fix: a server error (5xx, e.g. raw.githubusercontent.com's "503 Backend.max_conn reached",
+    2026-11-23), 429 Too Many Requests, a timeout or a dropped connection. A 404 or a bad file is not."""
+    if isinstance(ex, urllib.error.HTTPError):
+        return ex.code >= 500 or ex.code == 429
+    return isinstance(ex, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def read_json(req, timeout=60):
+    """urlopen + json.load, retried on a transient() error (RETRY_DELAYS)."""
+    for delay in RETRY_DELAYS + (None,):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except Exception as ex:
+            if delay is None or not transient(ex):
+                raise
+            time.sleep(delay)
+
+
+def previous_tested(catalog):
+    """{id: tested.json-style entries} from a published catalog.json (each version's tested list): what a build keeps for a
+    plugin whose tested.json it could not read this time."""
+    return {p["id"]: [dict(t, version=v["version"], id=p["id"]) for v in p.get("versions", []) for t in v.get("tested", [])]
+            for p in (catalog or {}).get("plugins", [])}
+
+
+def load_previous(where):
+    """The published catalog.json from a path or an http(s) URL; {} (and a warning) when it can't be read."""
+    if not where:
+        return {}
+    try:
+        if re.match(r"https?://", where):
+            return read_json(urllib.request.Request(where, headers={"User-Agent": "mpc-vst-catalog"}))
+        return json.load(open(where))
+    except Exception as ex:
+        print("warning: --previous %s not read (%s): a tested.json that can't be read loses its results" % (where, ex), file=sys.stderr)
+        return {}
+
+
 class GitHub:
     """Release listing and asset download over the GitHub API. Tests substitute a fake with the same two methods."""
     def __init__(self, token=None):
@@ -540,19 +613,14 @@ class GitHub:
     def list_releases(self, repo):
         out, page = [], 1
         while True:
-            req = urllib.request.Request("https://api.github.com/repos/%s/releases?per_page=100&page=%d" % (repo, page),
-                                         headers=self.headers)
-            with urllib.request.urlopen(req, timeout=60) as r:
-                chunk = json.load(r)
+            chunk = self._get("https://api.github.com/repos/%s/releases?per_page=100&page=%d" % (repo, page))
             out += chunk
             if len(chunk) < 100:
                 return out
             page += 1
 
     def _get(self, url):
-        req = urllib.request.Request(url, headers=self.headers)
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return json.load(r)
+        return read_json(urllib.request.Request(url, headers=self.headers))
 
     def list_tags(self, repo):
         """[{name, sha}] for the repo's tags (sha = the tagged commit). Raises if the repo can't be read."""
@@ -583,8 +651,7 @@ class GitHub:
         req = urllib.request.Request("https://raw.githubusercontent.com/%s/HEAD/tested.json" % repo,
                                      headers={"User-Agent": "mpc-vst-catalog"})
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return json.load(r)
+            return read_json(req)
         except urllib.error.HTTPError as ex:
             if ex.code == 404:
                 return []
@@ -722,6 +789,7 @@ def tag_versions(e, src, yanked, tested, keep, problems):
     if not semver:
         problems.append({"id": e["id"], "tag": None, "error": "no vX.Y.Z tag found: tag a release to be listed"})
         return []
+    builds = e["build"].get("builds") or ["armv7"]   # what the script makes; omitted = a Gen1 (armv7) build only
     versions = []
     ordered = sorted(semver, key=lambda kt: kt[0], reverse=True)[:keep]
     for i, (key, t) in enumerate(ordered):
@@ -746,34 +814,46 @@ def tag_versions(e, src, yanked, tested, keep, problems):
             "warnings": [] if has_license else ["no LICENSE file at the root of this tag"],
             "tested": [{k: x.get(k, "") for k in ("device", "firmware", "date")} for x in tested if str(x["version"]).lstrip("v") == version],
         })
+        if "aarch64" in builds:   # as for a release zip: a Gen2 test counts only on a version with an aarch64 build
+            versions[-1]["gen2"] = True
+            if "armv7" not in builds:
+                versions[-1]["gen2_only"] = True
     return versions
 
 
 catalog_breakage = []   # the last build()'s 5b dry-run list (kept out of catalog.json while it is a dry run)
 
 
-def build(entries, src, cache, yanked, keep=10, now=None, require_portable=(), added=None, collections=None, confirmed=None):
-    """-> (catalog dict, problems list [{id, tag, error, unreadable?, superseded?}]). "unreadable" marks a repo or
-    release list that could not be read at all, as opposed to one that was read and found invalid.
+def build(entries, src, cache, yanked, keep=10, now=None, require_portable=(), added=None, collections=None, confirmed=None, all_entries=None,
+          previous=None):
+    """-> (catalog dict, problems list [{id, tag, error, unreadable?, transient?, superseded?}]). "unreadable" marks a repo or
+    release list that could not be read at all, as opposed to one that was read and found invalid. "transient": the read failed
+    with a server error or timeout even after retries (transient()), so catalog_issues.py opens no issue for it.
+    previous: the published catalog.json; a plugin whose tested.json can't be read this time keeps its test results from it.
     A plugin whose newest stable release is of the old layout (no "layout" field) gets a problem, so the catalog repo opens an
     issue for it. require_portable (entry ids): such a release is invalid instead (the PR check for new listings).
+    all_entries: the whole registry when entries is only a part of it (the PR check builds just the entries under review); whether a
+    repo is shared by several entries is decided from it, so the check judges a release the way the full build does.
     collections ({id: collection}, from load_collections): a member keeps its "collection" field only when the collection is
     in it with the same repo, and the catalog gets collections[] (collections_of)."""
     os.makedirs(cache, exist_ok=True)
     plugins, problems = [], []
+    kept_tested = previous_tested(previous)
     hosted = None   # the converted SDK zips already hosted, read once when the first SDK-only release turns up
     for e in entries:
         versions = []
         build_yourself = e.get("distribution", "release") == "build-yourself"
         releases = []
         all_time = 0   # every published release asset ever, whether or not it is listed (invalid, yanked or past --keep)
-        shared_repo = sum(1 for o in entries if o["repo"].lower() == e["repo"].lower()) > 1   # told apart by asset_pattern
+        shared_repo = sum(1 for o in (entries if all_entries is None else all_entries)
+                          if o["repo"].lower() == e["repo"].lower()) > 1   # told apart by asset_pattern
         failed = []    # this entry's failing releases, with their publish time (see "superseded" below)
         if not build_yourself:
             try:
                 releases = [dict(r, _repo=e["repo"]) for r in src.list_releases(e["repo"])]
             except Exception as ex:  # a repo we can't read: keep going, report it
-                problems.append({"id": e["id"], "tag": None, "unreadable": True, "error": "cannot list releases: %s" % ex})
+                problems.append({"id": e["id"], "tag": None, "unreadable": True, "error": "cannot list releases: %s" % ex,
+                                 **({"transient": True} if transient(ex) else {})})
             # a plugin that moved repo: its older releases (and their downloads) stay where they were published
             seen = {r.get("tag_name") for r in releases}
             for old in e.get("previous_repos", []):
@@ -787,7 +867,12 @@ def build(entries, src, cache, yanked, keep=10, now=None, require_portable=(), a
                 tested = [t for t in src.tested(e["repo"]) if isinstance(t, dict) and t.get("version") and t.get("device")
                           and (t["id"] == e["id"] if "id" in t else not shared_repo)]
             except Exception as ex:  # optional file: a bad one only costs the badges
-                problems.append({"id": e["id"], "tag": None, "error": "tested.json ignored: %s" % ex})
+                if transient(ex):   # the server, not the file: keep what the published catalog had
+                    tested = kept_tested.get(e["id"], [])
+                    problems.append({"id": e["id"], "tag": None, "transient": True,
+                                     "error": "tested.json not read (%s): kept %d published test results" % (ex, len(tested))})
+                else:
+                    problems.append({"id": e["id"], "tag": None, "error": "tested.json ignored: %s" % ex})
         if build_yourself:
             versions = tag_versions(e, src, yanked, tested, keep, problems)
         newest = max((r for r in releases if not r.get("draft")), key=lambda r: r.get("published_at") or "", default=None)
@@ -822,8 +907,8 @@ def build(entries, src, cache, yanked, keep=10, now=None, require_portable=(), a
                 continue   # another plugin's release in a shared repo, an old release from before the pattern existed, or another
                            # product's release in the same repo (its tags have another prefix: "desktop-v0.5.2" next to "v1.0.0")
             if len(assets) != 1:
-                failed.append(({"id": e["id"], "tag": tag, "error": "expected one asset matching %s, found %d" % (
-                                    e.get("asset_pattern", "*-mpc-armv7.zip"), len(assets))},
+                failed.append(({"id": e["id"], "tag": tag, "error": "expected one asset matching %s, found %d%s" % (
+                                    e.get("asset_pattern", "*-mpc-armv7.zip"), len(assets), asset_hint(e, rel) if not assets else "")},
                                rel.get("published_at") or ""))
                 continue
             pub = rel.get("published_at") or ""
@@ -993,7 +1078,7 @@ def build(entries, src, cache, yanked, keep=10, now=None, require_portable=(), a
             breakage.append(dict(b, id=p["id"]))
     hook_overlaps_of(plugins)
     catalog = {"schema": 1, "generated": (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-               "bar": BAR, "plugins": plugins}
+               "attribution": ATTRIBUTION, "bar": BAR, "plugins": plugins}
     catalog_breakage[:] = breakage
     if collections:
         catalog["collections"] = collections_of(plugins, collections)
@@ -1150,9 +1235,33 @@ def sdk_check(zpath, folder):
 
 
 def tag_prefix(tag):
-    """The part of a tag before its version: "desktop-" for "desktop-v0.5.2", "" for "v1.0.0"."""
-    return re.sub(r"v?\d+(\.\d+)*.*$", "", tag or "")
+    """The part of a tag before its version: "desktop-" for "desktop-v0.5.2", "" for "v1.0.0". A literal "v" starts the version, so
+    "8x8-vst-v1.0.0" gives "8x8-vst-" and not "" (a name that starts with a digit is not a version). Without a "v", the first number."""
+    tag = tag or ""
+    m = re.search(r"v\d+(\.\d+)*.*$", tag)
+    return tag[:m.start()] if m else re.sub(r"\d+(\.\d+)*.*$", "", tag)
 
+
+
+
+def asset_hint(e, rel):
+    """For "found 0": what the release does carry, a pattern that would match its armv7 zip, and the repo's current name when the
+    API answered under another one (a renamed repo). Makes the nightly issue say how to fix the entry (#1319: a plugin renamed
+    from PROPHETIC 6 to PROBLEM 6 failed every release with only "found 0")."""
+    zips = sorted(a["name"] for a in rel.get("assets", []) if a.get("name", "").endswith(".zip"))
+    out = []
+    if zips:
+        out.append("the release has %s" % ", ".join(zips[:6]) + (" and %d more" % (len(zips) - 6) if len(zips) > 6 else ""))
+        arm = [z for z in zips if z.endswith("-mpc-armv7.zip")]
+        ver = re.escape(str(rel.get("tag_name") or "").lstrip("v")) if rel.get("tag_name") else None
+        if len(arm) == 1 and ver and re.search(ver, arm[0]):
+            out.append('"asset_pattern": "%s" would match it' % re.sub(ver, "*", arm[0], count=1))
+    else:
+        out.append("the release has no .zip assets")
+    m = re.search(r"/repos/([^/]+/[^/]+)/releases/", rel.get("url") or "")
+    if m and m.group(1).lower() != rel.get("_repo", e["repo"]).lower():
+        out.append('the repo now answers as %s: update "repo"' % m.group(1))
+    return " (" + "; ".join(out) + ")"
 
 def hook_overlaps_of(plugins):
     """[{ids, versions, symbols, unchained}] for each pair of addins whose newest versions (stable, else beta) define the same functions
@@ -1204,7 +1313,10 @@ def main():
     ap.add_argument("--added", default="catalog/added.json")
     ap.add_argument("--confirmed", default="catalog/confirmed.json", help="{\"<id>@<version>\": \"why\"}: breakage a catalog maintainer reproduced")
     ap.add_argument("--collections", default=None, help="collection files (default: collections/ next to --registry)")
+    ap.add_argument("--listings", default=None, help="Other sources listings (default: listings/ next to --registry); written to listings.json, never to catalog.json")
     ap.add_argument("--keep", type=int, default=10)
+    ap.add_argument("--previous", default=None, metavar="PATH_OR_URL",
+                    help="the published catalog.json: a tested.json that can't be read (server error) keeps its results from it")
     ap.add_argument("--check-registry", action="store_true")
     ap.add_argument("--require-portable", metavar="ID", nargs="+",
                     help="validate only these entries' releases and fail when a newest release is of the old layout (PR check for new listings)")
@@ -1214,6 +1326,9 @@ def main():
     coll_dir = a.collections or os.path.join(os.path.dirname(os.path.normpath(a.registry)), "collections")
     collections, coll_problems = load_collections(coll_dir, entries, a.registry)
     reg_problems += coll_problems
+    listings, listing_problems = catalog_listings.load_listings(a.listings or os.path.join(os.path.dirname(os.path.normpath(a.registry)), "listings"),
+                                                                {e["id"] for e in entries})
+    reg_problems += listing_problems
     if a.check_registry:
         reg_problems += stray_files(os.path.dirname(os.path.normpath(a.registry))) + added_problems
         reg_problems += [(a.added, "%r is not a registry entry" % k) for k in sorted(added) if k not in {e["id"] for e in entries}]
@@ -1221,7 +1336,7 @@ def main():
     for f, m in reg_problems:
         print("error: %s: %s" % (f, m), file=sys.stderr)
     if a.check_registry:
-        print("%d entries, %d collections, %d problems" % (len(entries), len(collections), len(reg_problems)))
+        print("%d entries, %d collections, %d listings, %d problems" % (len(entries), len(collections), len(listings), len(reg_problems)))
         sys.exit(1 if reg_problems else 0)
     yanked = set(json.load(open(a.yanked))) if os.path.exists(a.yanked) else set()
     if a.require_portable:
@@ -1229,7 +1344,8 @@ def main():
         by_id, ids = {e["id"]: e for e in entries}, set(a.require_portable)
         while True:
             sel = [e for e in entries if e["id"] in ids]
-            catalog, problems = build(sel, GitHub(os.environ.get("GITHUB_TOKEN")), a.cache, yanked, a.keep, require_portable=set(a.require_portable), added=added, collections=collections)
+            catalog, problems = build(sel, GitHub(os.environ.get("GITHUB_TOKEN")), a.cache, yanked, a.keep, require_portable=set(a.require_portable), added=added, collections=collections,
+                                 all_entries=entries)
             more = {d for p in problems for d in p.get("absent", ())} & set(by_id) - ids
             if not more:
                 break
@@ -1242,10 +1358,11 @@ def main():
         sys.exit(1 if bad or reg_problems else 0)
     confirmed = json.load(open(a.confirmed)) if os.path.exists(a.confirmed) else {}
     catalog, problems = build(entries, GitHub(os.environ.get("GITHUB_TOKEN")), a.cache, yanked, a.keep, added=added, collections=collections,
-                              confirmed=confirmed)
+                              confirmed=confirmed, previous=load_previous(a.previous))
     os.makedirs(a.out, exist_ok=True)
     json.dump(catalog, open(os.path.join(a.out, "catalog.json"), "w"), indent=1)
     json.dump(problems, open(os.path.join(a.out, "problems.json"), "w"), indent=1)
+    catalog_listings.write_listings(listings, a.out)   # its own file: catalog.json never carries a listing
     # converted SDK zips to upload to <SDK_CONVERTED_REPO> release <SDK_CONVERTED_TAG> before the catalog is published (catalog.yml)
     open(os.path.join(a.out, "sdk-converted.txt"), "w").write("".join(p + "\n" for p in SDK_PENDING))
     flagged = flagged_of(catalog, entries)

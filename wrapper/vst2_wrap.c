@@ -58,8 +58,15 @@ static inline void ftz_restore(uint64_t saved) {
 #endif
 #ifndef HAS_DISPLAY_REV
 #define HAS_DISPLAY_REV 0 /* 1: the DSP changes values by itself (a worker thread, a state machine): on the readout poll
-                            * (every 100 ms, see housekeeping) read its "display_rev" and, when it changed, report every
+                            * (every DISPLAY_REV_MS, default 100 ms, see housekeeping) read its "display_rev" and, when it changed, report every
                             * value that moved and ask for an UpdateDisplay (status text, when= panels, meters) */
+#endif
+#ifndef DISPLAY_REV_MS
+#define DISPLAY_REV_MS 100 /* HAS_DISPLAY_REV: how often display_rev is read (ms). Lower makes engine-driven LEDs and values follow
+                            * sooner, at the cost of more engine reads; without DISPLAY_REV_THREAD each read runs on the audio thread */
+#endif
+#if DISPLAY_REV_MS < 10
+#error "DISPLAY_REV_MS below 10 ms"
 #endif
 #ifndef DISPLAY_REV_NO_UPDATE
 #define DISPLAY_REV_NO_UPDATE 0 /* 1 (with HAS_DISPLAY_REV): a changed display_rev only reports the values that moved
@@ -67,6 +74,45 @@ static inline void ftz_restore(uint64_t saved) {
                                  * programs and rebuilding the screen, which closes its PRESET popup ten times a second under live
                                  * meters; value-driven widgets (picture, meter) still move. Text readouts then redraw only on an
                                  * UpdateDisplay from elsewhere (a preset pick): show live numbers as pictures. */
+#endif
+#ifndef ON_NO_UPDATE_PREFIX
+/* A key prefix, e.g. "ph_": a list tile whose key starts with it reports a lit-state change by
+ * audioMasterAutomate only, with no UpdateDisplay. MPC answers every UpdateDisplay by re-listing the programs, which
+ * restarts its PRESET drawer; a playhead that lights a tile each beat would do that each beat. Unset: every lit change
+ * also asks for an UpdateDisplay, as before. */
+#endif
+#ifndef LIT_UPDATE_ON_TEXT_POLL
+#define LIT_UPDATE_ON_TEXT_POLL 0 /* 1: the UpdateDisplay a lit-state, polled-text or display_rev change asks
+                                   * for waits 100 ms from the first such change, so lit tiles, texts and a display_rev that change
+                                   * together (a bar line) cost MPC one UpdateDisplay, though the polls read them at different
+                                   * blocks: each one restarts MPC's PRESET drawer. Not with DISPLAY_REV_THREAD. */
+#endif
+#ifndef ECHO_GUARD_POLLED_ONLY
+#define ECHO_GUARD_POLLED_ONLY 1 /* the list-tile echo guard in set_param_now skips "poll": false params, which the debounce
+                                  * (TILE_DEBOUNCE_MS) guards instead. Only the "<key>_on" poll pushes an echo, and only that poll resets the guard, so
+                                  * a guarded unpolled tile that MPC reads back as 0 (one that never lights) sends 1 at every touch
+                                  * and acted on the first one only (poc/wrapopts: one touch in three). 0: every list tile is guarded
+                                  * by its echo, as before 2026-11-29, and no list tile is debounced. */
+#endif
+#ifndef TILE_DEBOUNCE_MS   /* the debounce of an unpolled list tile without "debounce_ms" of its own (ECHO_GUARD_POLLED_ONLY): */
+#if defined(__aarch64__) && defined(__linux__)   /* a Gen2 MPC; an Apple-silicon desktop build is aarch64 too, and gets 0 */
+#define TILE_DEBOUNCE_MS 150   /* a Gen2 MPC delivers one tap as two presses: docs/NOTES.md, 2026-10-30, "one tap on a drawn button
+                                * arrives as two presses 30-140 ms apart", a user's trace on one Live III (MPC OS 3.9.1) of the plugin
+                                * manager's drawn keys and buttons, eight presses 30 to 140 ms apart at 10 ms resolution. 150 covers
+                                * that worst case with almost no margin and tiles were not traced: adjust as Gen2 traces come */
+#else
+#define TILE_DEBOUNCE_MS 0     /* Gen1 (Force, MPC One) delivers one press per tap: no debounce, every deliberate tap acts; and the
+                                * x86 and macOS builds (host tests, desktop) */
+#endif
+#endif
+#ifndef OPTION_ANSWER_INDEX
+#define OPTION_ANSWER_INDEX 0 /* 1: a fully numeric answer for an option param is the option's index, before
+                               * any label match (as before #859). For an engine that answers every option with its index: with
+                               * labels that are numbers ("1".."16"), the answer "9" would otherwise match the label "9" (index 8). */
+#endif
+#ifndef NO_ENGINE_CHANGED
+#define NO_ENGINE_CHANGED 0 /* 1: no mpc_engine_changed hook (engine.h). Its weak undefined reference does not link
+                             * on Apple platforms (Mach-O), where an engine without the hook is built for macOS and iOS too. */
 #endif
 #ifndef PARAM_TEXT_MAX
 #define PARAM_TEXT_MAX 24 /* value text length handed to the host, NUL included. The VST2 spec says 8, JUCE's buffer is
@@ -181,14 +227,17 @@ typedef struct {
     int n_on;                      /* of those, how many may still have a "<key>_on" (not yet answered -1) */
     int on_acc, text_acc;          /* poll work owed, in frames x params; a visit costs 441 / 4410 of it */
     int on_cur, text_cur;          /* where the next visit continues in poll_list */
-    int rev_poll;                  /* HAS_DISPLAY_REV: frames until the next display_rev read (every 100 ms) */
+    int rev_poll;                  /* HAS_DISPLAY_REV: frames until the next display_rev read (every DISPLAY_REV_MS) */
     int playing;             /* HAS_TRANSPORT: last transport state sent */
     double ppq;              /* HAS_TRANSPORT: song position at the last block, to spot a jump back */
     volatile char need_update_display;  /* deferred audioMasterUpdateDisplay -- see setParameter() */
+    char lit_pending;        /* LIT_UPDATE_ON_TEXT_POLL: a lit or text change waits for one UpdateDisplay ... */
+    int lit_wait;            /* ... in this many frames: 100 ms after the first, so every cell that changed with it was read */
     float pend0, pend0_from;  /* a host set of parameter 0 not applied yet, and where parameter 0 was before it */
     int has_pend0;            /* (see setParameter) */
     char last_rev[16];       /* HAS_DISPLAY_REV: the "display_rev" last seen */
-    float last_norm[NPARAMS];   /* HAS_DISPLAY_REV: value last reported per param (-1 = never) */
+    float last_norm[NPARAMS];   /* HAS_DISPLAY_REV: value last reported per param (-1 = never); written by the host's thread
+                                 * (rev_mark) and the scan's (rev_scan), so read and written with __atomic */
 #ifdef DISPLAY_REV_THREAD
     pthread_t rev_th; volatile int rev_stop; int rev_th_on;   /* the display_rev reporter thread (see rev_scan) */
 #endif
@@ -202,6 +251,7 @@ typedef struct {
     int update_wait;         /* frames until another audioMasterUpdateDisplay may be sent (see housekeeping) */
     int program;             /* NPRESETS: the preset last picked (not in the engine's state; 0 after a reload) */
     void *spage;             /* SAMPLE_PAGE: the page on the MPC Sample's screen (sample_page.h), or NULL */
+    int audio_seen;          /* __atomic: run_block has run once (the page opens only then: sample_page.h) */
 #ifdef SAMPLE_PAGE
     /* The page runs on the draw handler's threads; what it changes is posted here and applied at the start of the next
      * block (page_apply), on the thread that already applies MIDI CCs and the held parameter 0, so the host-side
@@ -255,13 +305,18 @@ static void norm_to_str(const param_t *p, float n, char *buf, int len) {
 static float str_to_norm(const param_t *p, const char *s) {
     if (p->nopts) {
         int idx = -1;
+        if (OPTION_ANSWER_INDEX) {
+            char *end = NULL;
+            const long v = strtol(s, &end, 10);
+            if (end && end != s && *end == 0) idx = (int)v;
+        }
         /* An exact label match comes first, even when the label starts with a digit: option
          * lists like {"1/32","1/16","1/8"} or {"201","202"} used to be parsed as numbers
          * (atoi("1/16") == 1), so the host read back the wrong option and the control snapped
          * back (mpc-vst-tape-echo, device 2026-10-31). Only a fully numeric answer is taken as
          * the engine's own index. */
-        for (int i = 0; i < p->nopts; i++)
-            if (!strcasecmp(s, p->opts[i])) { idx = i; break; }
+        for (int i = 0; i < p->nopts && idx < 0; i++)
+            if (!strcasecmp(s, p->opts[i])) idx = i;
         if (idx < 0) {
             char *end = NULL;
             const long v = strtol(s, &end, 10);
@@ -318,12 +373,16 @@ static void set_param_now(AEffect *e, int32_t i, float n) {
     /* One tap on a drawn button reaches us as two presses 30 to 140 ms apart, with no release between (the finger going down and lifting;
      * Live III, 2026-10-30, docs/NOTES.md), so "Program >" stepped two programs and a keyboard key typed twice. A momentary param ignores a
      * second press within debounce_ms of the last one acted on (vst.json "debounce_ms", default 250, 0 = off). The wrapper's own spring-back
-     * to 0 and the host's echo of it are releases, not presses, and pass. */
-    if (p->momentary && p->debounce_ms > 0 && n > 0.5f) {
+     * to 0 and the host's echo of it are releases, not presses, and pass. An unpolled list tile ("poll": false) is debounced the same way,
+     * by TILE_DEBOUNCE_MS unless it has a "debounce_ms" of its own (gen_vst.py: -1): ECHO_GUARD_POLLED_ONLY takes it out of the echo guard,
+     * which had caught the second press. The first press always acts at once; only a repeat within the window is dropped. */
+    const int tile = ECHO_GUARD_POLLED_ONLY && p->string_display && p->no_poll;
+    const int debounce = p->debounce_ms >= 0 ? p->debounce_ms : tile ? TILE_DEBOUNCE_MS : 0;
+    if ((p->momentary || tile) && debounce > 0 && n > 0.5f) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         long long now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
-        if (w->press_ms[i] && now - w->press_ms[i] < p->debounce_ms) return;
+        if (w->press_ms[i] && now - w->press_ms[i] < debounce) return;
         w->press_ms[i] = now;
     }
     if (popup_set(w->open, i, n)) {
@@ -425,7 +484,7 @@ static void set_param_now(AEffect *e, int32_t i, float n) {
      * setParameter from inside that. Feeding the echo back into the engine re-selects the
      * row that just turned off. A real tap already moved the host Toggle Switch; remember
      * that value so the next poll only corrects the previous row. */
-    if (p->string_display && w->last_on[i] >= 0) {
+    if (p->string_display && !(ECHO_GUARD_POLLED_ONLY && p->no_poll) && w->last_on[i] >= 0) {
         int on = n > 0.5f ? 1 : 0;
         if (w->last_on[i] == on + 1) return;
         w->last_on[i] = (signed char)(on + 1);
@@ -447,13 +506,33 @@ static void set_param_now(AEffect *e, int32_t i, float n) {
  * is a preset, and every knob moved since goes back to it. So a host set of parameter 0 waits for the next block (or for
  * a read of it, its display text, a preset, the state, another parameter) and only the last one counts; a pair that ends
  * where it started is dropped. The host's own toggle reads nothing in between. */
+/* The params rev_scan reports (not momentary, popup or text). */
+static int rev_reported(int i) { return !(PARAMS[i].momentary || popup_is(i) || PARAMS[i].string_display); }
+
+/* HAS_DISPLAY_REV: a value the host set is not news for rev_scan. Without this, last_norm kept the value from before the
+ * host's write, so the next changed display_rev reported the param again: a Q-Link turned slowly snapped back to where
+ * the scan had read it, and a value the engine rounds (an integer range) jumped to the rounded one (#1256, Griddler).
+ * When the engine's value is the host's rounded (within half a step), it is recorded and not reported. When the wrapper
+ * moved it further than rounding (a "nudge_pct" or "qlink_ticks" tick, an option settled from a drag), the host's value is
+ * recorded instead, so the next scan reports the real one and MPC's running value does not drift from the plugin's (a
+ * slow sweep of a 0-255 param skipped numbers without it, #1287). n: the value the host sent. */
+static void rev_mark(wrap_t *w, int32_t i, float n) {
+    if (HAS_DISPLAY_REV && i >= 0 && i < NPARAMS && rev_reported(i)) {
+        const param_t *p = &PARAMS[i];
+        float v = get_norm(w, i);
+        float step = p->nopts > 1 ? 1.0f / (p->nopts - 1) : p->int_display && p->max > p->min ? 1.0f / (p->max - p->min) : 0;
+        float rec = step > 0 && fabsf(v - clamp01(n)) >= step * 0.5f ? clamp01(n) : v;
+        __atomic_store(&w->last_norm[i], &rec, __ATOMIC_RELAXED);
+    }
+}
+
 static void flush_pend0(AEffect *e) {
     wrap_t *w = e->object;
     if (!__atomic_exchange_n(&w->has_pend0, 0, __ATOMIC_ACQ_REL)) return;
     float to, from;   /* atomic: the host's thread may be setting a new pair while the audio thread flushes */
     __atomic_load(&w->pend0, &to, __ATOMIC_RELAXED);
     __atomic_load(&w->pend0_from, &from, __ATOMIC_RELAXED);
-    if (fabsf(to - from) > 1e-6f) set_param_now(e, 0, to);
+    if (fabsf(to - from) > 1e-6f) { set_param_now(e, 0, to); rev_mark(w, 0, to); }
 }
 
 static void setParameter(AEffect *e, int32_t i, float n) {
@@ -466,6 +545,7 @@ static void setParameter(AEffect *e, int32_t i, float n) {
     }
     flush_pend0(e);
     set_param_now(e, i, n);
+    rev_mark(w, i, n);
 }
 
 static float getParameter(AEffect *e, int32_t i) {
@@ -562,20 +642,25 @@ static void render_events(wrap_t *w, float **out, int32_t n, int accumulate) {
 }
 #endif
 
+static void lit_hold(wrap_t *w) {   /* LIT_UPDATE_ON_TEXT_POLL (not with DISPLAY_REV_THREAD: not atomic) */
+    if (!w->lit_pending) { w->lit_pending = 1; w->lit_wait = 4410; }   /* 100 ms at the contract's 44100 Hz, as the polls count */
+}
+
 /* HAS_DISPLAY_REV: when the engine's "display_rev" moved, report every param whose value changed, so the host moves controls
  * and re-evaluates IndexedEnabling (when= panels), not only text. Each report is an audioMasterAutomate, which MPC handles
  * synchronously and which can wait on its UI thread: a plugin whose display_rev moves all the time (meters) stalled MPC's
  * audio workers ~20 ms every few seconds from the audio thread (measured on a Live III). DISPLAY_REV_THREAD
- * runs this on a normal-priority thread of the wrapper's own instead (rev_thread), every 100 ms. */
+ * runs this on a normal-priority thread of the wrapper's own instead (rev_thread), every DISPLAY_REV_MS (100 ms). */
 static void rev_scan(wrap_t *w) {
     char rev[16];
     if (eng_get(w, "display_rev", rev, sizeof rev) > 0 && strcmp(rev, w->last_rev)) {
         snprintf(w->last_rev, sizeof w->last_rev, "%s", rev);
-        if (!DISPLAY_REV_NO_UPDATE) w->need_update_display = 1;
+        if (!DISPLAY_REV_NO_UPDATE) { if (LIT_UPDATE_ON_TEXT_POLL) lit_hold(w); else w->need_update_display = 1; }
         for (int i = 0; i < NPARAMS; i++) {
-            if (PARAMS[i].momentary || popup_is(i) || PARAMS[i].string_display) continue;
+            if (!rev_reported(i)) continue;
             float v = get_norm(w, i);
-            if (fabsf(v - w->last_norm[i]) > 1e-4f) { w->last_norm[i] = v; w->master(&w->fx, audioMasterAutomate, i, 0, 0, v); }
+            float last; __atomic_load(&w->last_norm[i], &last, __ATOMIC_RELAXED);
+            if (fabsf(v - last) > 1e-4f) { __atomic_store(&w->last_norm[i], &v, __ATOMIC_RELAXED); w->master(&w->fx, audioMasterAutomate, i, 0, 0, v); }
         }
     }
 }
@@ -585,7 +670,7 @@ static void *rev_thread(void *arg) {
     wrap_t *w = arg;
     pthread_setname_np(pthread_self(), "vst-rev");
     while (!w->rev_stop) {
-        struct timespec ts = {0, 100000000};
+        struct timespec ts = {DISPLAY_REV_MS / 1000, (DISPLAY_REV_MS % 1000) * 1000000L};
         nanosleep(&ts, NULL);
         if (!w->rev_stop) rev_scan(w);
     }
@@ -616,7 +701,7 @@ static void housekeeping(AEffect *e, int32_t n) {
      * constantly (a clock) asks for at most 10 UpdateDisplays a second. Costs about one get_param per polled param per poll
      * on the audio thread; docs/BENCH.md measures it (Chordsmith, 10 polled params: idle p99 under 4% of a block). */
     int poll_rev = (w->rev_poll -= n) <= 0;
-    if (poll_rev && (w->rev_poll += 4410) <= 0) w->rev_poll = 4410;   /* for any block size */
+    if (poll_rev && (w->rev_poll += DISPLAY_REV_MS * 441 / 10) <= 0) w->rev_poll = DISPLAY_REV_MS * 441 / 10;   /* for any block size */
     if (w->npoll) {
         int on_k = 0, text_k = 0;
         if (w->n_on > 0) { w->on_acc += n * w->n_on; on_k = w->on_acc / 441; w->on_acc -= on_k * 441; if (on_k > w->n_on) on_k = w->n_on; }
@@ -637,7 +722,10 @@ static void housekeeping(AEffect *e, int32_t n) {
                 if (w->last_on[i] != on + 1) {
                     w->last_on[i] = (signed char)(on + 1);
                     w->master(&w->fx, audioMasterAutomate, i, 0, 0, (float)on);
-                    w->need_update_display = 1;
+#ifdef ON_NO_UPDATE_PREFIX   /* "" ON_NO_UPDATE_PREFIX: a string literal or no build (vst.json: "\"ph_\"") */
+                    if (strncmp(PARAMS[i].key, "" ON_NO_UPDATE_PREFIX, sizeof "" ON_NO_UPDATE_PREFIX - 1))
+#endif
+                    { if (LIT_UPDATE_ON_TEXT_POLL) lit_hold(w); else w->need_update_display = 1; }
                 }
             } else {
                 w->last_on[i] = -1;
@@ -653,17 +741,21 @@ static void housekeeping(AEffect *e, int32_t n) {
                 for (const char *c = b2; *c; c++) h = (h ^ (unsigned char)*c) * 16777619u;
                 if (h != w->last_text[i]) {
                     w->last_text[i] = h;
-                    w->need_update_display = 1;
+                    if (LIT_UPDATE_ON_TEXT_POLL) lit_hold(w); else w->need_update_display = 1;
                 }
             }
         }
     }
+    /* LIT_UPDATE_ON_TEXT_POLL: lit and text changes ask for one UpdateDisplay together, 100 ms after the first of them: the
+     * text poll is spread over the blocks, so cells that changed at the same moment are read up to 100 ms apart */
+    if (LIT_UPDATE_ON_TEXT_POLL && w->lit_pending && (w->lit_wait -= n) <= 0) { w->lit_pending = 0; w->need_update_display = 1; }
 #ifndef DISPLAY_REV_THREAD
     if (HAS_DISPLAY_REV && poll_rev) rev_scan(w);
 #else
     (void)poll_rev;
 #endif
     /* parameters the engine changed by itself (engine.h mpc_engine_changed): reported as a CC's are, just below */
+#if !NO_ENGINE_CHANGED
     if (mpc_engine_changed) {
         char key[64];
         pthread_mutex_lock(&w->lock);
@@ -677,6 +769,7 @@ static void housekeeping(AEffect *e, int32_t n) {
                 }
         pthread_mutex_unlock(&w->lock);
     }
+#endif
     if ((w->cc_report -= n) <= 0) {
         w->cc_report = 1024;
         for (int i = 0; i < NPARAMS; i++)
@@ -707,6 +800,7 @@ static void run_block(AEffect *e, float **in, float **out, int32_t n, int accumu
     flush_pend0(e);   /* parameter 0, set since the last block (setParameter) */
 #ifdef SAMPLE_PAGE
     page_apply(w);    /* knob, dial and preset changes from the page on the MPC Sample's screen */
+    if (!w->audio_seen) __atomic_store_n(&w->audio_seen, 1, __ATOMIC_RELEASE);
 #endif
     housekeeping(e, n);
     /* A conforming host passes real input to an effect, but a plugin scanner (and the device's own load
@@ -744,6 +838,7 @@ static void run_block(AEffect *e, float **out, int32_t n, int accumulate) {
     flush_pend0(e);   /* parameter 0, set since the last block (setParameter) */
 #ifdef SAMPLE_PAGE
     page_apply(w);    /* knob, dial and preset changes from the page on the MPC Sample's screen */
+    if (!w->audio_seen) __atomic_store_n(&w->audio_seen, 1, __ATOMIC_RELEASE);
 #endif
     housekeeping(e, n);
 #if SAMPLE_ACCURATE
@@ -946,8 +1041,8 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
         return 1;
 #ifdef SAMPLE_PAGE
     case effMainsChanged:
-        /* The page opens when the host first gets the instance ready to play, not at creation: a scan or probe instance
-         * MPC makes and drops would otherwise open a page under the same name (the draw handler shows the newest). */
+        /* The page's wait starts when the host first gets the instance ready to play, not at creation (a scan or probe
+         * instance MPC makes and drops), and the page itself opens on the first audio block (sample_page.h). */
         if (v && !w->spage) w->spage = sample_page_open(w);
         return 1;
     case effSetSampleRate: case effSetBlockSize: return 1;
@@ -998,8 +1093,14 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
     }
 }
 
+static pthread_mutex_t g_api_lock = PTHREAD_MUTEX_INITIALIZER;
+
 __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMasterCallback master) {
+    /* One engine table, also when two instances are created on two threads at once; a NULL from mpc_engine() is asked
+     * again at the next call, as before the lock */
+    pthread_mutex_lock(&g_api_lock);
     if (!g_api) g_api = mpc_engine();
+    pthread_mutex_unlock(&g_api_lock);
     if (!g_api) return NULL;
 #ifdef PLUG_EFFECT
     if (!g_api->process) return NULL;   /* an effect port must provide process() */

@@ -78,7 +78,12 @@ jobs:
 The Plugin Manager lives in its own repo since 2026-11 ([open-mpc/plugin-manager](https://github.com/open-mpc/plugin-manager)) and calls this workflow like any port (`asset_name: Plugin-Manager-G2`, `retire: OpenMPC - VST - Plugin Manager G2`). Its registry entry lists `previous_repos: [open-mpc/mpc-vst-plugins]`, where its releases up to 1.1.0 stay.
 
 A port calls it from its own repo with a `workflow_dispatch` workflow that takes the version. Pin this repo to one
-commit in both places:
+commit in both places, and **move the pin to the current `main` before every release**: the installer templates and the release
+checks reach a release only through the pin. 8X8 and 9X9 1.0.0 were built at a pin from the day before and still shipped the old
+`uninstall.sh` (it left the plugin folder behind on MPC OS 3.10.1+, 2026-11-19), and `catalog_check.py` only warns about it.
+After the build, run `python3 tools/catalog_check.py <zip> --catalog` with `main` checked out: "install.sh differs from this
+repo's current template" means the zip predates a template change, so re-pin and rebuild (unless the old template is kept under
+`tools/release/previous/`, below):
 ```yaml
 jobs:
   vst:
@@ -108,14 +113,36 @@ version that is already published. Publishing the draft creates the tag.
   `.so` (`DEST` is relative to the plugin folder).
 
 ## What the installer does
+**Changing an installer template (`tools/release/install.sh`, `uninstall.sh`, and the addin ones).** `catalog_check.py` compares a
+release's scripts with the current template and warns when they differ, so every published release would warn after the change.
+When the change is an improvement that only some installs need (an external drive, a message), and an older zip still installs and
+uninstalls correctly, keep the old template: copy the *previous* `install.sh` / `uninstall.sh` (addin scripts under `addin/`) into
+`tools/release/previous/<date>/` in the same PR, with the placeholders (`@NAME@`, ...) as they were. `catalog_check.py` then
+accepts a script that matches the current template or any file kept there. Do **not** keep a template that is wrong for installs it
+should handle (#1013: the zip installed to `/sdcard/Synths` on 3.10.1+; 8X8/9X9 1.0.0: `uninstall.sh` left the folder): leaving
+it out is what makes `catalog_check.py` ask for a rebuild. The choice is a maintainer's: `tools/release/` is reviewed by a code
+reviewer and a maintainer (docs/CATALOG_REVIEW.md, "Code review"). `tools/release/previous/2026-11-26/` holds the templates from
+before the external-drive change (#1218).
+Placeholders are filled by `render_installer()` in `tools/catalog_check.py`, which `release.py` and the check share: on the
+`NAME='...'; SKIN='...'` assignment line an apostrophe in the plugin or folder name is written `'\\''` (so `L'Cronx - VST - X`
+is a valid shell string); comments and messages keep the plain name. Before 2026-12-04 `release.py` wrote the raw name there, which
+broke the script for such a name, and the check could not match a hand-escaped one (MAKINA 0.1.3, #1351: a false "differs" warning).
+
 Run on the device as root (`sh install.sh [-y] [-n] [-t <synths-dir>]`):
 1. Checks root, armv7, that `MPC.settings` exists and `SHA256SUMS`, and asks for confirmation.
 2. Stops MPC (`systemctl stop acvs`, or `inmusic-mpc` when the device has no `acvs` service, as on some MPC OS 2.x versions and on Hakai-enabled systems) and waits for it to exit. A trap restarts MPC on any error.
    `-n` (also on `uninstall.sh`) defers this to the caller: the script neither stops nor starts MPC and refuses to run while MPC is
    running. A batch installer stops MPC once, runs every plugin's `install.sh -y -n`, then starts MPC once. The caller must
    start MPC again even if one install fails.
-3. Copies `portable/<skin>/` next to its target (`/sdcard/Synths`, or `-t <folder>`), carries over the files the user
-   added (the manifest's `user_data`, see `--user-data`), and swaps the new folder in.
+3. Copies `portable/<skin>/` next to its target (`-t <folder>`; without it, the folder this MPC OS loads from: on the MPC
+   Sample its SD card's `Synths` folder (an error when no card is in), otherwise an existing copy in `<drive>/VST2 Plugins`,
+   then on MPC OS 3.10.1+ `<drive>/VST2 Plugins` on the first drive that has that folder (the internal drives first, then every
+   mounted `/media/<drive>`: an external SSD, a USB stick or card; since 2026-11-26, before which an external drive was missed),
+   otherwise `/sdcard/Synths`, or the internal drive's Synths folder on Gen2; it prints the one it picks. The generated
+   `INSTALL.md` says the same since 2026-11-22), carries over the files the user
+   added (the manifest's `user_data`, see `--user-data`), and swaps the new folder in. Copying onto an exFAT or FAT drive
+   prints no "can't preserve ownership" line per file any more (those drives have no owners); other copy errors still show
+   and still stop the install. A `VST2 Plugins` target gets no noexec warning (MPC OS 3.10.1+ remounts its drive exec).
    Then it puts back executable bits and symlinks from the package's `MODES` file (written by `release.py`): a zip unpacked
    on Windows, or copied file by file, loses both, and an engine that bundles binaries (yt-dlp, ffmpeg, a private Python) then fails.
 4. Backs up `MPC.settings` to `MPC.settings.bak-<so>-<date>`. `plugin_list.awk` (BusyBox awk) drops any entry with
@@ -126,6 +153,11 @@ Run on the device as root (`sh install.sh [-y] [-n] [-t <synths-dir>]`):
    there, and moves the user's own files (`user_data`) from `/sdcard/vst/<path>` into the plugin folder. Done only after
    the settings edit succeeded; nothing else in `/sdcard/vst` is touched.
 6. Starts MPC.
+
+`uninstall.sh [-y] [-n] [-t <synths-dir>]` removes the `MPC.settings` entry and the plugin folder, keeping `user_data`. Without
+`-t` it looks for the folder where `install.sh` puts it: `<drive>/VST2 Plugins` on the same drives in the same order (external
+ones included), then
+`/sdcard/Synths`. When it finds no folder it says so and still exits 0 (issue #1037, 2026-11-19).
 
 Why MPC is stopped for the edit: it holds its settings in memory while it runs and saves them itself, so an edit made
 underneath it can be lost (then the plugin is missing after the next restart). Tools that rebuild the whole list from the
@@ -154,7 +186,7 @@ It is not shipped in the release zips yet; the device-side store script (docs/CA
 `plugin.json`). Users on 3.10.1 unzip it and copy the folder into `VST2 Plugins`. The Plugin Manager release carries
 `OpenMPC-Plugin-Manager-<ver>-Gen1.zip` / `-Gen2.zip` made this way, next to the normal zips. Tests: `tools/test_folder_zip.py`.
 
-**SDK-format zip (Akai's plugin folder, 2026-11-03, offline; not yet loaded on a device).** The reusable release workflow
+**SDK-format zip (Akai's plugin folder, 2026-11-03; first loaded on a device 2026-11-23, Gen1 on MPC OS 3.10.1, docs/NOTES.md).** The reusable release workflow
 (`vst-release.yml`) also attaches `<Name>-<ver>-mpc-sdk.zip`, made by `tools/sdk_zip.py OUT.zip <armv7 zip> [<aarch64 zip>]`: one
 folder for every MPC, `plugin.json` with both `file32` and `file64`. The binaries are `<slug>-arm32.so` / `<slug>-arm64.so` at the
 folder root, not in the SDK's `VST/` subfolder (allowed: `plugin.json` gives the path), because our plugins take their own folder
@@ -174,8 +206,17 @@ the SDK's path (`VST/<slug>-arm32.so`). The SDK finds its folder by walking up f
 `release.py --so-path`, so every check and the install scripts are the usual ones; `tools/sdk_zip.py` then joins the zips back into
 the SDK zip with the same paths. A plugin without `Plugin Skins/TUI.json` and `version.xml` is refused. Extra options (`--bench`,
 `--user-data` ...) go on to release.py. Tests: `tools/test_sdk_release.py`. In CI: `vst-release.yml` with `sdk_project` ("Releasing from CI"). A release with only the SDK zip is converted by the catalog itself (docs/CATALOG.md). On Windows (2026-11-14): `release.py` writes `/` paths in the zip, `SHA256SUMS` and
-`MODES`, LF line endings, and takes ELF binaries and `#!` scripts as executable (Windows has no exec bits); clone this repo with
-`core.autocrlf false`, or the canonical `install.sh` / `plugin_list.awk` go into the zip with CRLF and fail the identity check.
+`MODES`, LF line endings, and takes ELF binaries and `#!` scripts as executable (Windows has no exec bits); `.gitattributes` pins
+`tools/release/*` to LF, so a Windows clone is fine now (before that, a `core.autocrlf` clone put CRLF into
+`plugin_list.awk` and the device's awk stopped at its first line of code, 2026-11-17). `release.py` writes
+`plugin_list.awk` with LF and no BOM, gives a payload's own `sh`/`awk` scripts (`--extra`) LF too, and refuses to write
+the zip when `install.sh`, `uninstall.sh`, `plugin_list.awk`, `SHA256SUMS` or `MODES` has a CR or a BOM;
+`catalog_check.py` reports those five as errors and any other `.sh`/`.awk` in the package as a warning.
+
+`tools/install_smoke.py <zip>` unpacks a package, runs its `install.sh` and `uninstall.sh` against a scratch Synths
+folder and a minimal `MPC.settings` (the installer's `MPC_INSTALL_TEST=1` mode), and checks the plugin folder, the
+plugin-list entry and a second install that must not duplicate it: the last check before a zip is uploaded, no device
+needed (Git Bash on Windows, or any POSIX shell).
 
 ## Renaming a plugin (2026-11-13)
 On MPC OS 3.10.1 a plugin's folder must be `<maker> - VST - <name>`, so a new name is a new folder. Release it with the reusable

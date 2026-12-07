@@ -8,7 +8,7 @@ On MPC OS 3.10, addins load through a systemd drop-in in `/run` (tmpfs). After e
 
 ## What this patch does
 
-Installs a Lua device script on the persistent content drive (`/nvme` on a Live III, `/sdcard` on others). MPC loads device scripts from `MPC Documents/Devices/` at every start. The script:
+Installs a Lua device script on the persistent content drive (`/nvme` on a Live III, `/sdcard` on others, `/storage` on a Gen2 unit without NVMe such as an MPC One or Key 37; tried in that order). MPC loads device scripts from `MPC Documents/Devices/` at every start. The script:
 
 1. Checks `/data/mpc-addins/` for installed addins
 2. Checks MPC's `LD_PRELOAD` to see if they are loaded
@@ -23,6 +23,18 @@ its own `/run` drop-in, `94-mpc-drumpad.conf`, so a reboot switched it off too. 
 library runs the patch's saved script with `reapply`, which writes the drop-in only if the copy was made from the MPC this system runs
 (after a firmware update it leaves MPC stock). Both drop-ins share the one restart. The Plugin Manager installs this patch together with
 the 16-pad patch on Gen2 (`also_installs` in `catalog/patches.json`), so no USB stick or SSH is needed.
+
+**Since 1.3.0, addin boot hooks.** Some addins keep state in `/run` that is not a drop-in, such as a helper service. An addin can
+name a boot script in its `addin.manifest`:
+
+```sh
+ADDIN_BOOT=link.sh
+```
+
+Once per boot, the library runs `sh <file> boot` from the addin's folder, with a clean environment and its output in
+`/tmp/addin-restore.log`. It runs in the detached child, before the restart if there is one. Only a plain file name in the addin's own
+folder is accepted (letters, digits, `.`, `_`, `-`; not starting with `.`). A hook should return quickly and start anything long-lived with
+`systemd-run`, since processes started from inside MPC end when MPC restarts.
 
 ## Updating
 
@@ -52,7 +64,9 @@ Or install through the Plugin Manager app's patches section.
 
 ## Requirements
 
-- Gen2 device (aarch64): Live III, One G2, Key G2, XL. Tested on a Live III.
+- Gen2 device (aarch64): Live III, One G2, Key G2, XL. Tested on a Live III. On an MPC One G2 `status` finds the content drive
+  at `/storage` (reported on a device in #1040, with the same probe order); `install` and the restore after a reboot are not
+  tested there, nor whether MPC 3.10 on that model scans `/storage/MPC Documents/Devices` for device scripts.
 - Gen1 device (armv7): Live, Live II, One, X, Key 61/37, Force. Since 1.1.0 the script carries an armv7 build of the same
   `addin_restore.c` and picks it by `uname -m`; checked offline only. The catalog entry still lists `aarch64` until a Gen1 device
   on MPC OS 3.10.1 has run it (one reboot, addins restored).
@@ -77,7 +91,8 @@ All files are on the persistent content drive. They survive reboots and firmware
 order of `LD_PRELOAD`, same 8 s restart). `build.sh` cross-compiles it with Zig (`python3 -m pip install ziglang==0.13.0`) for aarch64 and
 armv7 against glibc 2.31, checks that the libraries need nothing but libc, and regenerates `addin-restore-patch.sh` from
 `script.template.sh`. Tests: `build.sh test` (12 cases of the library under ASan/UBSan, on the host) and `test_script.sh` (the script's
-status, install, update of 1.1.0 and uninstall, in Docker, for both CPUs).
+status, install, update of 1.2.0 and uninstall, in Docker, for both CPUs). Since 2026-12-05 the committed script is 1.3.0 (until
+then it was still the 1.2.0 build, so no device got boot hooks from it).
 
 ## Uninstall
 
